@@ -481,6 +481,17 @@ class MainActivity : Activity() {
                 servers = found
                 selected = if (found.size == 1) 0 else -1
                 renderServers()
+
+                // OpenWire starts after the phone as often as before it. A single
+                // scan at launch left the app sitting on "no servers" until the
+                // user noticed and pressed SCAN by hand, which reads as "it will
+                // not connect". Keep looking while the empty list is on screen.
+                if (found.isEmpty() && !isFinishing && !isDestroyed) {
+                    scanAction.text = "SEARCHING"
+                    window.decorView.postDelayed({
+                        if (!scanning && !isFinishing && !isDestroyed && servers.isEmpty()) scanNetwork()
+                    }, 3000)
+                }
             }
         }.start()
     }

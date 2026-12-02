@@ -22,6 +22,9 @@ const val CHANNELS = 2
 const val FRAME_MS = 20
 const val UDP_PORT_OFFSET = 2
 
+/** Hard floor on the jitter buffer ceiling, in frames. 25 = 500 ms. */
+private const val MIN_CEILING = 25
+
 data class ServerInfo(
     val name: String,
     val host: String,
@@ -208,6 +211,24 @@ class JitterBuffer(
             if (seq < nextSeq) return              // late: the listener already moved on
             if (frames.containsKey(seq)) return     // duplicate
             frames[seq] = data
+
+            // A buffer that may only ever grow is a buffer whose latency only
+            // ever grows: one GC pause or one AudioTrack stall while on a slow
+            // output route and the queue stays seconds deep for the rest of the
+            // session. Overflow means the link outran playback, so shed from the
+            // front - the oldest audio is the audio that can no longer be heard
+            // in time anyway.
+            val ceiling = maxOf(MIN_CEILING, target * 4)
+            if (frames.size > ceiling) {
+                var drop = frames.size - target
+                while (drop > 0 && frames.isNotEmpty()) {
+                    val k = frames.firstKey()
+                    frames.remove(k)
+                    nextSeq = k + 1
+                    lost++
+                    drop--
+                }
+            }
             lock.notifyAll()
         }
     }

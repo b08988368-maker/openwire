@@ -34,7 +34,12 @@ constexpr uint16_t kChannels      = 2;
 constexpr uint32_t kFrameMs       = 20;
 constexpr uint32_t kFrameSamples  = kRate * kFrameMs / 1000;
 constexpr size_t   kMaxQueued     = 8;
+constexpr size_t   kMaxClients    = 16;
 constexpr uint32_t kMinKbps       = 6000;
+constexpr uint32_t kKbpsStep      = 32000;
+// A loopback endpoint delivers nothing while the desktop is idle, so the pacer
+// cannot wait for captured data to appear before it starts sending.
+constexpr int      kPrimeTicks    = 5;
 constexpr uint16_t kUdpOffset     = 2;      // UDP stream lives on tcp port + 2
 
 // MinGW ships mstcpip.h without this one; it is a plain WSAIOW code.
@@ -139,11 +144,49 @@ std::atomic<float> outGain{1.0f};
     std::thread discoveryThread;
     std::thread acceptThread;
     std::thread udpThread;
-    SOCKET listenSock = INVALID_SOCKET;
-    SOCKET discoSock = INVALID_SOCKET;
-    SOCKET udpSock = INVALID_SOCKET;
+    // Written by the worker thread that owns each socket, read by the pacer and
+    // by stop(): plain SOCKETs here are a data race on a 64-bit handle.
+    std::atomic<SOCKET> listenSock{INVALID_SOCKET};
+    std::atomic<SOCKET> discoSock{INVALID_SOCKET};
+    std::atomic<SOCKET> udpSock{INVALID_SOCKET};
     std::atomic<uint16_t> udpPort{47812};
     uint64_t lastSweep = 0;
+
+    // start() must not report success before the three sockets are bound. The
+    // binds happen on worker threads, so the result is posted back here.
+    std::mutex readyMu;
+    std::condition_variable readyCv;
+    int readyCount = 0;
+    bool bindFailed = false;
+    void reportBind(bool ok) {
+        std::lock_guard lk(readyMu);
+        if (!ok) bindFailed = true;
+        ++readyCount;
+        readyCv.notify_all();
+    }
+
+    // Client threads were detached, so stop() could return and ~Impl free this
+    // object while a client loop was still reading `running`, `hubMu` and
+    // `clients`. Own them, join them, and prune finished ones as they retire -
+    // a joined-but-retained std::thread still holds a thread handle.
+    struct ClientThread {
+        std::thread t;
+        std::atomic<bool> done{false};
+    };
+    std::mutex clientThreadsMu;
+    std::vector<std::unique_ptr<ClientThread>> clientThreads;
+
+    // Caller holds clientThreadsMu.
+    void reapClientThreads() {
+        for (auto it = clientThreads.begin(); it != clientThreads.end();) {
+            if ((*it)->done.load()) {
+                if ((*it)->t.joinable()) (*it)->t.join();
+                it = clientThreads.erase(it);
+            } else {
+                ++it;
+            }
+        }
+    }
 
     std::mutex hubMu;
     std::vector<std::shared_ptr<Client>> clients;
@@ -188,6 +231,17 @@ std::atomic<float> outGain{1.0f};
     void logLine(const std::string& s) {
         std::lock_guard lk(logMu);
         if (logger) logger(s);
+    }
+
+    // The bitrate arrives from the client. Each distinct value used to create a
+    // permanent Opus encoder and a permanent entry in the per-frame encode loop,
+    // so 40 clients asking for 40 rates meant 40 encodes every 20 ms. Pin the
+    // ladder: at most a handful of live encoders regardless of what is asked for.
+    static uint32_t quantizeKbps(uint32_t v, uint32_t cap) {
+        const uint32_t hi = std::max<uint32_t>(kMinKbps, cap);
+        v = std::clamp(v, uint32_t(kMinKbps), hi);
+        const uint32_t q = ((v + kKbpsStep / 2) / kKbpsStep) * kKbpsStep;
+        return std::clamp(q, uint32_t(kMinKbps), hi);
     }
 
     OpusEncoder* encoderFor(uint32_t kbps) {
@@ -329,6 +383,7 @@ std::atomic<float> outGain{1.0f};
         // Banking two frames before the first send means the buffer can never
         // dip below one afterwards, at the cost of 40 ms once at start.
         bool primed = false;
+        int primeTicks = 0;
 
         while (running) {
             auto now = clock::now();
@@ -390,10 +445,14 @@ std::atomic<float> outGain{1.0f};
                     droppedFrames.fetch_add(drop / frameFloats);
                 }
                 if (!primed) {
-                    if (pending.size() < frameFloats * 2) {
-                        sendThisTick = false;
-                    } else {
+                    // Open on time as well as on data. Waiting for two frames of
+                    // captured audio meant the pacer never opened at all on an
+                    // idle desktop, because a loopback endpoint delivers nothing
+                    // while nothing renders.
+                    if (pending.size() >= frameFloats * 2 || ++primeTicks >= kPrimeTicks) {
                         primed = true;
+                    } else {
+                        sendThisTick = false;
                     }
                 }
                 if (sendThisTick) {
@@ -402,7 +461,12 @@ std::atomic<float> outGain{1.0f};
                     if (g == 1.0f) {
                         std::copy(pending.begin(), pending.begin() + long(have), frame.begin());
                     } else {
-                        for (size_t i = 0; i < have; ++i) frame[i] = pending[i] * g;
+                        // opus_encode_float wants [-1,1]; the PCM path clamped and
+                        // this one did not, so a boost gain fed it out-of-range
+                        // samples and the encoder produced garbage.
+                        for (size_t i = 0; i < have; ++i) {
+                            frame[i] = std::clamp(pending[i] * g, -1.f, 1.f);
+                        }
                     }
                     if (have < frameFloats) {
                         // Hold the last sample rather than stepping to zero: a
@@ -467,11 +531,11 @@ std::atomic<float> outGain{1.0f};
 
             next += period;
             const auto after = clock::now();
-            if (after - next > std::chrono::milliseconds(200)) {
-                // Suspended, or a sendto stalled: resync rather than fire a
-                // catch-up burst the phone would hear as a jump.
-                next = after;
-            }
+            // `next += period` advances one period per loop, so a stall shorter
+            // than the old 200 ms threshold fired a frame per iteration until the
+            // schedule caught up: a 150 ms suspend produced ten datagrams in
+            // 0.1 ms, which the phone heard as a jump. Resync on any overrun.
+            if (after >= next) next = after;
         }
 
         if (tick) {
@@ -509,14 +573,23 @@ std::atomic<float> outGain{1.0f};
         // Append only. Encoding and sending belong to the pacer: doing that work
         // here made the send cadence equal to the WASAPI period, and a loopback
         // stream delivers nothing at all while the endpoint is idle.
+        //
+        // The bound matters: capture keeps arriving even if the pacer has stalled,
+        // and 48 kHz stereo is 384 KB/s of float. The pacer trims to five frames on
+        // every tick, so it normally never gets near this.
+        constexpr size_t kMaxPendingSamples = size_t(kFrameSamples) * kChannels * 10;
         std::lock_guard lk(pendMu);
         pending.insert(pending.end(), in, in + size_t(count) * kChannels);
+        if (pending.size() > kMaxPendingSamples) {
+            const size_t drop = pending.size() - kMaxPendingSamples;
+            pending.erase(pending.begin(), pending.begin() + long(drop));
+        }
     }
 
     void discoveryLoop() {
         const SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
-        if (s == INVALID_SOCKET) return;
-        discoSock = s;
+        if (s == INVALID_SOCKET) { reportBind(true); return; }   // discovery is optional
+        discoSock.store(s);
 
         BOOL yes = TRUE;
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<char*>(&yes), sizeof yes);
@@ -528,7 +601,8 @@ std::atomic<float> outGain{1.0f};
         if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == SOCKET_ERROR) {
             logLine("discovery: port " + std::to_string(kDiscoveryPort) + " busy");
             closesocket(s);
-            discoSock = INVALID_SOCKET;
+            discoSock.store(INVALID_SOCKET);
+            reportBind(true);
             return;
         }
 
@@ -536,6 +610,7 @@ std::atomic<float> outGain{1.0f};
         mreq.imr_multiaddr.s_addr = inet_addr(kGroup);
         mreq.imr_interface.s_addr = INADDR_ANY;
         setsockopt(s, IPPROTO_IP, IP_ADD_MEMBERSHIP, reinterpret_cast<char*>(&mreq), sizeof mreq);
+        reportBind(true);
 
         char buf[256];
         while (running) {
@@ -547,10 +622,15 @@ std::atomic<float> outGain{1.0f};
             if (std::memcmp(buf, "OWIRE1?", 6) != 0) continue;
 
             char reply[160];
+            // snprintf returns the length it *would* have written, so passing it
+            // straight to sendto over-reads the stack buffer whenever the server
+            // name is long enough to overflow it.
             const int len = std::snprintf(reply, sizeof reply, "OWIRE2 %s %u %u %u %u 3\n",
                                           name.c_str(), unsigned(port.load()), kRate, kChannels,
                                           unsigned(udpPort.load()));
-            sendto(s, reply, len, 0, reinterpret_cast<sockaddr*>(&from), fromLen);
+            if (len <= 0) continue;
+            const int sendLen = len >= int(sizeof reply) ? int(sizeof reply) - 1 : len;
+            sendto(s, reply, sendLen, 0, reinterpret_cast<sockaddr*>(&from), fromLen);
         }
     }
 
@@ -561,7 +641,7 @@ std::atomic<float> outGain{1.0f};
         if ((codec != 0 && codec != 1) || b[11] != kChannels) return;
         if (get32(b + 12) != kRate || get16(b + 20) != kFrameMs) return;
 
-        const uint32_t kbps = codec ? 0 : std::clamp(get32(b + 16), kMinKbps, maxKbps.load());
+        const uint32_t kbps = codec ? 0 : quantizeKbps(get32(b + 16), maxKbps.load());
 
         uint8_t ack[16];
         std::memcpy(ack, "OWIRE2OK", 8);
@@ -586,6 +666,8 @@ std::atomic<float> outGain{1.0f};
                 return;
             }
         }
+
+        if (clients.size() >= kMaxClients) return;
 
         auto c = std::make_shared<Client>();
         c->udp = true;
@@ -614,8 +696,8 @@ std::atomic<float> outGain{1.0f};
 
     void udpLoop() {
         const SOCKET s = socket(AF_INET, SOCK_DGRAM, 0);
-        if (s == INVALID_SOCKET) return;
-        udpSock = s;
+        if (s == INVALID_SOCKET) { reportBind(false); return; }
+        udpSock.store(s);
 
         int rcv = 512 * 1024;
         setsockopt(s, SOL_SOCKET, SO_RCVBUF, reinterpret_cast<char*>(&rcv), sizeof rcv);
@@ -633,10 +715,12 @@ std::atomic<float> outGain{1.0f};
         if (bind(s, reinterpret_cast<sockaddr*>(&addr), sizeof addr) == SOCKET_ERROR) {
             logLine("udp: bind failed on port " + std::to_string(udpPort.load()));
             closesocket(s);
-            udpSock = INVALID_SOCKET;
+            udpSock.store(INVALID_SOCKET);
+            reportBind(false);
             return;
         }
         logLine("udp stream on " + std::to_string(udpPort.load()));
+        reportBind(true);
 
         uint8_t buf[1600];
         while (running) {
@@ -644,7 +728,15 @@ std::atomic<float> outGain{1.0f};
             int fromLen = sizeof from;
             const int n = recvfrom(s, reinterpret_cast<char*>(buf), int(sizeof buf), 0,
                                    reinterpret_cast<sockaddr*>(&from), &fromLen);
-            if (n <= 0) continue;
+            if (n < 0) {
+                // A persistent socket error would spin this loop at full speed.
+                const int err = WSAGetLastError();
+                if (err != WSAEWOULDBLOCK && err != WSAETIMEDOUT && running) {
+                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                }
+                continue;
+            }
+            if (n == 0) continue;
 
             if (n == 4 && std::memcmp(buf, "PING", 4) == 0) {
                 udpTouch(from);
@@ -656,8 +748,8 @@ std::atomic<float> outGain{1.0f};
 
     void acceptLoop() {
         const SOCKET ls = socket(AF_INET, SOCK_STREAM, 0);
-        if (ls == INVALID_SOCKET) return;
-        listenSock = ls;
+        if (ls == INVALID_SOCKET) { reportBind(false); return; }
+        listenSock.store(ls);
 
         // No SO_REUSEADDR here: on Windows it lets a second process bind the same
         // port and silently steal every connection.
@@ -669,9 +761,11 @@ std::atomic<float> outGain{1.0f};
             listen(ls, SOMAXCONN) == SOCKET_ERROR) {
             logLine("stream: bind failed on port " + std::to_string(port.load()));
             closesocket(ls);
-            listenSock = INVALID_SOCKET;
+            listenSock.store(INVALID_SOCKET);
+            reportBind(false);
             return;
         }
+        reportBind(true);
 
         while (running) {
             sockaddr_in from{};
@@ -685,11 +779,38 @@ std::atomic<float> outGain{1.0f};
             char ip[64] = {0};
             inet_ntop(AF_INET, &from.sin_addr, ip, sizeof ip);
 
+            // Each accepted socket costs a handle and a thread. Without a cap a
+            // remote peer can open connections until the process runs out.
+            {
+                std::lock_guard lk(hubMu);
+                if (clients.size() >= kMaxClients) {
+                    closesocket(s);
+                    logLine(std::string("refused ") + ip + ": client limit reached");
+                    continue;
+                }
+            }
+
+            // The 24-byte handshake must arrive promptly: a peer that connects
+            // and says nothing otherwise pins a thread and a socket forever.
+            DWORD rcvTimeout = 5000;
+            setsockopt(s, SOL_SOCKET, SO_RCVTIMEO,
+                       reinterpret_cast<char*>(&rcvTimeout), sizeof rcvTimeout);
+
             auto c = std::make_shared<Client>();
             c->s = s;
             c->ip = ip;
             c->sinceMs = nowMs();
-            std::thread([this, c] { clientLoop(c); }).detach();
+            {
+                std::lock_guard lk(clientThreadsMu);
+                reapClientThreads();
+                auto rec = std::make_unique<ClientThread>();
+                ClientThread* raw = rec.get();
+                rec->t = std::thread([this, c, raw] {
+                    clientLoop(c);
+                    raw->done.store(true);
+                });
+                clientThreads.push_back(std::move(rec));
+            }
         }
     }
 
@@ -716,7 +837,7 @@ std::atomic<float> outGain{1.0f};
             return;
         }
 
-        kbps = codec ? 0 : std::clamp(kbps, kMinKbps, maxKbps.load());
+        kbps = codec ? 0 : quantizeKbps(kbps, maxKbps.load());
         c->codec = codec;
         c->kbps = kbps;
 
@@ -750,6 +871,22 @@ std::atomic<float> outGain{1.0f};
                                [&] { return !c->q.empty() || !c->alive; });
                 if (c->q.empty()) {
                     if (!c->alive) break;
+                    // Liveness must not depend on audio flowing. With a silent
+                    // capture there is never a send to fail on, so a client that
+                    // disconnects would keep its entry, thread and socket until
+                    // the next packet - in practice for the rest of the session.
+                    // Poll the socket: 0 means FIN, <0 means reset.
+                    fd_set rd;
+                    FD_ZERO(&rd);
+                    FD_SET(c->s, &rd);
+                    timeval tv{0, 0};
+                    const int ready = select(0, &rd, nullptr, nullptr, &tv);
+                    if (ready < 0) break;
+                    if (ready > 0) {
+                        char scratch[256];
+                        const int n = recv(c->s, scratch, int(sizeof scratch), 0);
+                        if (n <= 0) break;
+                    }
                     continue;
                 }
                 p = std::move(c->q.front());
@@ -858,7 +995,6 @@ bool Server::start(uint16_t port, const std::string& name, const std::wstring& d
     impl_->frames.store(0);
     impl_->bytesOut.store(0);
     impl_->seq = 0;
-    impl_->pending.clear();
     {
         std::lock_guard lk(impl_->pendMu);
         impl_->pending.clear();
@@ -878,11 +1014,33 @@ bool Server::start(uint16_t port, const std::string& name, const std::wstring& d
         return false;
     }
 
+    {
+        std::lock_guard lk(impl_->readyMu);
+        impl_->readyCount = 0;
+        impl_->bindFailed = false;
+    }
+
     impl_->udpPort.store(uint16_t(port + kUdpOffset));
     impl_->discoveryThread = std::thread([this] { impl_->discoveryLoop(); });
     impl_->acceptThread = std::thread([this] { impl_->acceptLoop(); });
     impl_->udpThread = std::thread([this] { impl_->udpLoop(); });
     impl_->senderThread = std::thread([this] { impl_->senderLoop(); });
+
+    // Do not claim to be listening until the sockets actually are. The binds run
+    // on the worker threads, so a port conflict used to surface as "listening"
+    // followed by two bind-failed lines and a dead server that reported healthy.
+    {
+        std::unique_lock lk(impl_->readyMu);
+        impl_->readyCv.wait_for(lk, std::chrono::seconds(2),
+                                [&] { return impl_->readyCount >= 3; });
+        const bool failed = impl_->bindFailed;
+        lk.unlock();
+        if (failed) {
+            impl_->logLine("port " + std::to_string(port) + " is already in use");
+            stop();
+            return false;
+        }
+    }
 
     impl_->logLine("listening on " + std::to_string(port) + " as \"" + impl_->name + "\"");
     return true;
@@ -900,16 +1058,13 @@ void Server::stop() {
     if (impl_->senderThread.joinable()) impl_->senderThread.join();
 
     if (impl_->listenSock != INVALID_SOCKET) {
-        closesocket(impl_->listenSock);
-        impl_->listenSock = INVALID_SOCKET;
+        closesocket(impl_->listenSock.exchange(INVALID_SOCKET));
     }
     if (impl_->discoSock != INVALID_SOCKET) {
-        closesocket(impl_->discoSock);
-        impl_->discoSock = INVALID_SOCKET;
+        closesocket(impl_->discoSock.exchange(INVALID_SOCKET));
     }
     if (impl_->udpSock != INVALID_SOCKET) {
-        closesocket(impl_->udpSock);
-        impl_->udpSock = INVALID_SOCKET;
+        closesocket(impl_->udpSock.exchange(INVALID_SOCKET));
     }
 
     impl_->shutdownClients();
@@ -917,6 +1072,18 @@ void Server::stop() {
     if (impl_->discoveryThread.joinable()) impl_->discoveryThread.join();
     if (impl_->acceptThread.joinable()) impl_->acceptThread.join();
     if (impl_->udpThread.joinable()) impl_->udpThread.join();
+
+    // Client threads hold a shared_ptr to their Client and touch this object, so
+    // they have to be joined before the destructor can free it. shutdownClients()
+    // above sets alive=false and shuts the sockets down, which unwedges a send.
+    {
+        std::lock_guard lk(impl_->clientThreadsMu);
+        impl_->reapClientThreads();
+        for (auto& ct : impl_->clientThreads) {
+            if (ct->t.joinable()) ct->t.join();
+        }
+        impl_->clientThreads.clear();
+    }
 
     impl_->freeEncoders();
     impl_->logLine("stopped");

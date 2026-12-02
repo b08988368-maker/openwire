@@ -7,9 +7,9 @@ No accounts, no ads, no trial, no telemetry, no bitrate locks.
 
 | Piece | Path | State |
 |---|---|---|
-| Windows control panel (Win32 + GDI+, no UI framework) | `src/gui.cpp`, `src/server.cpp` | **built** → `dist/openwire-gui.exe` (1,861,368 B, static, version resource, own icon) |
-| Windows console server (same core, no window) | `src/main.cpp` | **built** → `dist/openwire.exe` (1,408,121 B), static) |
-| Android client (Kotlin, framework only) | `android/` | **built** → `dist/openwire-1.0.apk` (660,273 B, signed CN=OpenWire, UDP + jitter buffer) |
+| Windows control panel (Win32 + GDI+, no UI framework) | `src/gui.cpp`, `src/server.cpp` | **built** → `dist/openwire-gui.exe` (1,902,029 B, static, version resource, own icon) |
+| Windows console server (same core, no window) | `src/main.cpp` | **built** → `dist/openwire.exe` (1,428,648 B), static) |
+| Android client (Kotlin, framework only) | `android/` | **built** → `dist/OpenWire-1.1.apk` (664,269 B, signed CN=OpenWire, UDP + jitter buffer) |
 
 `owcore` is a static library holding the whole engine: WASAPI capture, Opus tier
 encoders, TCP hub, discovery responder. The GUI and the console are two thin
@@ -215,7 +215,7 @@ that rule exists.
 
 ```powershell
 $sdk = "$env:TEMP\owbuild\sdk\platform-tools"
-& "$sdk\adb.exe" install -r dist\openwire-1.0.apk
+& "$sdk\adb.exe" install -r dist\OpenWire-1.1.apk
 ```
 
 **3. USB drag-and-drop.** Plug in, choose File Transfer, copy the APK to
@@ -288,6 +288,40 @@ of exactly one frame, so the audio clock stays honest instead of underrunning.
   No encoder, no decoder, nothing to fail on a device without an Opus decoder -
   and the lowest latency the protocol can do. It is a LAN mode: 1.5 Mbps over
   Wi-Fi is nothing, over a relay it is not.
+
+## Changes in 1.1
+
+Server:
+
+- Client threads are owned and joined instead of detached, and finished ones are
+  reaped on accept. Detached threads let `stop()` return while a client loop was
+  still reading the object being freed, and every accepted connection leaked a
+  thread handle until shutdown.
+- 16-client cap and a 5 s handshake timeout. A peer that connected and sent
+  nothing used to pin a socket and a thread for the life of the process.
+- `start()` reports a bind failure instead of logging `listening` and then dying
+  quietly, so a second instance on a busy port exits with an error.
+- The pacer resyncs after any overrun. The old 200 ms threshold let every shorter
+  stall fire a burst of frames (`next += period` advanced one period per loop).
+- The pacer primes on a timer, not only on captured audio. A loopback endpoint
+  delivers nothing while the desktop is idle, so the stream used to stay silent
+  for as long as nothing played.
+- Client-requested bitrates are quantised to a fixed ladder. Each distinct value
+  used to create a permanent encoder that was then run on every 20 ms frame.
+- Discovery reply clamped to the reply buffer: `snprintf` returns the length it
+  would have written, not the length it did.
+- Socket handles are atomic, the capture buffer is bounded, gain is clamped
+  before `opus_encode_float`.
+
+Client:
+
+- The jitter buffer has a ceiling. It could only grow, so one stall ratcheted the
+  delay for the rest of the session.
+- A decoder that stops accepting input is treated as stalled. The fallback to the
+  raw tier keyed off `fed > 60`, which a dead decoder never reaches, so the phone
+  played silence indefinitely while reports showed it connected.
+- Discovery retries every 3 s while the server list is empty, so it no longer
+  matters whether the server or the phone starts first.
 
 ## Behaviour notes
 

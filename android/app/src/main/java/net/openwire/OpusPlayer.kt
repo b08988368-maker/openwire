@@ -166,6 +166,15 @@ class OpusPlayer(
         val player = track ?: return
         if (released) return
 
+        // A decoder that has already thrown is not going to recover: every
+        // further queueInputBuffer throws again at 50 Hz. Keep the track clock
+        // running with silence and let the probe above take the raw tier.
+        if (firstError.isNotEmpty()) {
+            try { player.write(silence, 0, silence.size) } catch (_: Throwable) {}
+            level *= 0.85f
+            return
+        }
+
         try {
             if (packet == null) {
                 player.write(silence, 0, silence.size)
@@ -274,7 +283,18 @@ class OpusPlayer(
      * real device: no PCM at all, and PCM that is all zeros while the track is
      * happily playing. Both sound like "Opus has no sound".
      */
-    fun stalled(): Boolean = decoding && fed > 60 && (produced == 0L || peak < 0.01f)
+    /**
+     * True when the decode path is not producing audio.
+     *
+     * The original test was `fed > 60 && (produced == 0 || peak < 0.01)`, which
+     * assumed the decoder keeps accepting input. A decoder that dies mid-stream
+     * (MediaCodec reports err 0xe on this class of device) stops accepting input
+     * after the first frame, so `fed` never reaches 60 and the check returned
+     * false forever: silent playback, no fallback, every frame dropped.
+     */
+    fun stalled(): Boolean =
+        firstError.isNotEmpty() ||
+            (decoding && fed > 60 && (produced == 0L || peak < 0.01f))
 
     fun stop() {
         released = true

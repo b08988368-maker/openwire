@@ -10,8 +10,11 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
+#include <condition_variable>
 #include <cstdio>
 #include <functional>
+#include <mutex>
 #include <string>
 #include <thread>
 #include <vector>
@@ -36,20 +39,58 @@ public:
 
     ~WasapiLoopback() { stop(); }
 
+    // Returns false when the endpoint could not be opened. The capture thread
+    // opens it, so this waits for the first attempt to report: without that the
+    // caller cannot tell a working stream from a machine with no render device.
     bool start(Sink sink, UINT32 rate, UINT16 channels, UINT32 frameMs,
                const std::wstring& deviceId = std::wstring()) {
+        // A previous run that exited on its own leaves a joinable thread behind,
+        // and assigning a new std::thread over one calls std::terminate.
+        if (thread_.joinable()) {
+            running_ = false;
+            thread_.join();
+        }
+        if (event_) { CloseHandle(event_); event_ = nullptr; }
+
         sink_ = std::move(sink);
         rate_ = rate;
         ch_ = channels;
         frameMs_ = frameMs;
         deviceId_ = deviceId;
+        silence_.assign(static_cast<size_t>(rate / 1000 * frameMs) * channels, 0.0f);
+
+        // Owned here, not by the capture thread: the retry loop reuses one event
+        // for every attempt, so there is no window where stop() can signal a
+        // handle the thread has already closed.
+        event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+        if (!event_) {
+            std::fprintf(stderr, "capture: CreateEvent failed\n");
+            return false;
+        }
+
+        {
+            std::lock_guard lk(initMu_);
+            initDone_ = false;
+            initOk_ = false;
+        }
         running_ = true;
         thread_ = std::thread([this] { run(); });
+
+        // Capped so a wedged driver cannot hang the caller forever.
+        std::unique_lock lk(initMu_);
+        initCv_.wait_for(lk, std::chrono::seconds(5), [this] { return initDone_; });
+        const bool ok = initOk_;
+        lk.unlock();
+
+        if (!ok) {
+            stop();
+            return false;
+        }
         return true;
     }
 
     void stop() {
-        if (!running_.exchange(false)) return;
+        running_.exchange(false);
         if (event_) SetEvent(event_);
         if (thread_.joinable()) thread_.join();
         if (event_) { CloseHandle(event_); event_ = nullptr; }
@@ -57,6 +98,18 @@ public:
 
 private:
     void run();
+    // One open-and-stream attempt. S_OK means the stream ended because stop()
+    // was requested; anything else is the HRESULT that killed the attempt.
+    HRESULT attempt(bool& streaming);
+    // Tells start() how the first attempt went. Idempotent: the first report of
+    // a run wins, so a stream that dies hours later cannot mask the answer.
+    void reportInit(bool ok) {
+        std::lock_guard lk(initMu_);
+        if (initDone_) return;
+        initOk_ = ok;
+        initDone_ = true;
+        initCv_.notify_all();
+    }
 
     Sink sink_;
     UINT32 rate_ = 48000;
@@ -67,31 +120,75 @@ private:
     std::thread thread_;
     HANDLE event_ = nullptr;
     std::vector<float> silence_;
+
+    std::mutex initMu_;
+    std::condition_variable initCv_;
+    bool initDone_ = false;
+    bool initOk_ = false;
 };
 
 inline void WasapiLoopback::run() {
-    CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    // COM is per-thread, and every path out of this function has to undo it
+    // exactly once. The old code returned early on seven failure paths and
+    // leaked the apartment on each.
+    const HRESULT coHr = CoInitializeEx(nullptr, COINIT_MULTITHREADED);
+    const bool coInit = SUCCEEDED(coHr);
+    if (FAILED(coHr) && coHr != RPC_E_CHANGED_MODE) {
+        std::fprintf(stderr, "capture: CoInitializeEx 0x%08lx\n", (unsigned long)coHr);
+    }
 
+    unsigned failures = 0;
+
+    while (running_) {
+        bool streaming = false;
+        const HRESULT hr = attempt(streaming);
+
+        // A stream that never opened has to answer start() immediately; a stream
+        // that did open has already answered from inside attempt().
+        if (!streaming) reportInit(false);
+        if (!running_) break;
+
+        // The endpoint was removed, disabled or changed, or the engine
+        // invalidated the client. Rebuild the stream. Without this the thread
+        // sat in a 50 ms wait for the rest of the process lifetime while the
+        // front-end still reported a live server, and a re-plugged headset
+        // never came back.
+        if (streaming) failures = 0;
+        ++failures;
+        const DWORD waitMs = failures < 8 ? 250u : 2000u;
+        std::fprintf(stderr, "capture: %s (0x%08lx); retry in %lu ms\n",
+                     streaming ? "stream ended" : "endpoint open failed",
+                     (unsigned long)hr, (unsigned long)waitMs);
+        for (DWORD waited = 0; waited < waitMs && running_; waited += 50) {
+            WaitForSingleObject(event_, 50);
+        }
+    }
+
+    if (coInit) CoUninitialize();
+}
+
+inline HRESULT WasapiLoopback::attempt(bool& streaming) {
     using Microsoft::WRL::ComPtr;
     ComPtr<IMMDeviceEnumerator> devEnum;
     ComPtr<IMMDevice> device;
     ComPtr<IAudioClient> client;
     ComPtr<IAudioCaptureClient> capture;
 
-    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
-                                IID_PPV_ARGS(&devEnum)))) {
+    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+                                 IID_PPV_ARGS(&devEnum));
+    if (FAILED(hr)) {
         std::fprintf(stderr, "capture: CoCreateInstance(MMDeviceEnumerator) failed\n");
-        return;
+        return hr;
     }
-    HRESULT devHr;
     if (deviceId_.empty()) {
-        devHr = devEnum->GetDefaultAudioEndpoint(eRender, eConsole, &device);
+        hr = devEnum->GetDefaultAudioEndpoint(eRender, eConsole, &device);
     } else {
-        devHr = devEnum->GetDevice(deviceId_.c_str(), &device);
+        hr = devEnum->GetDevice(deviceId_.c_str(), &device);
     }
-    if (FAILED(devHr)) {
-        std::fprintf(stderr, "capture: render endpoint unavailable\n");
-        return;
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "capture: render endpoint unavailable (0x%08lx)\n",
+                     (unsigned long)hr);
+        return hr;
     }
     // Which endpoint are we actually capturing? On a machine with virtual
     // devices and Bluetooth headsets the default is not always the speakers, and
@@ -112,10 +209,11 @@ inline void WasapiLoopback::run() {
         }
     }
 
-    if (FAILED(device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
-                                reinterpret_cast<void**>(client.GetAddressOf())))) {
+    hr = device->Activate(__uuidof(IAudioClient), CLSCTX_ALL, nullptr,
+                          reinterpret_cast<void**>(client.GetAddressOf()));
+    if (FAILED(hr)) {
         std::fprintf(stderr, "capture: IAudioClient activation failed\n");
-        return;
+        return hr;
     }
 
     // The mix format is what the endpoint actually runs at. AUTOCONVERTPCM is
@@ -164,27 +262,41 @@ inline void WasapiLoopback::run() {
     const DWORD flags = AUDCLNT_STREAMFLAGS_LOOPBACK |
                         AUDCLNT_STREAMFLAGS_EVENTCALLBACK;
 
-    HRESULT hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, &wf.Format, nullptr);
+    hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, dur, 0, &wf.Format, nullptr);
+    if (hr == AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED) {
+        // Event-driven shared mode rejects a duration that is not a whole
+        // number of device periods and hands back the size it will accept.
+        // Without this the stream failed outright on such an endpoint.
+        UINT32 aligned = 0;
+        if (SUCCEEDED(client->GetBufferSize(&aligned)) && aligned > 0) {
+            const REFERENCE_TIME alignedDur = static_cast<REFERENCE_TIME>(
+                (10000.0 * 1000 * aligned / rate_) + 0.5);
+            hr = client->Initialize(AUDCLNT_SHAREMODE_SHARED, flags, alignedDur, 0,
+                                    &wf.Format, nullptr);
+        }
+    }
     if (FAILED(hr)) {
-        std::fprintf(stderr, "capture: Initialize 0x%08lx (device busy or format refused)\n", hr);
-        return;
+        std::fprintf(stderr, "capture: Initialize 0x%08lx (device busy or format refused)\n",
+                     (unsigned long)hr);
+        return hr;
     }
 
-    event_ = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-    if (!event_ || FAILED(client->SetEventHandle(event_))) {
-        std::fprintf(stderr, "capture: event handle setup failed\n");
-        return;
+    ResetEvent(event_);
+    hr = client->SetEventHandle(event_);
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "capture: SetEventHandle 0x%08lx\n", (unsigned long)hr);
+        return hr;
     }
-    if (FAILED(client->GetService(IID_PPV_ARGS(capture.GetAddressOf())))) {
+    hr = client->GetService(IID_PPV_ARGS(capture.GetAddressOf()));
+    if (FAILED(hr)) {
         std::fprintf(stderr, "capture: IAudioCaptureClient unavailable\n");
-        return;
+        return hr;
     }
-    if (FAILED(client->Start())) {
-        std::fprintf(stderr, "capture: Start failed\n");
-        return;
+    hr = client->Start();
+    if (FAILED(hr)) {
+        std::fprintf(stderr, "capture: Start failed 0x%08lx\n", (unsigned long)hr);
+        return hr;
     }
-
-    silence_.assign(static_cast<size_t>(rate_ / 1000 * frameMs_) * ch_, 0.0f);
 
     UINT32 granted = 0;
     if (SUCCEEDED(client->GetBufferSize(&granted))) {
@@ -200,19 +312,40 @@ inline void WasapiLoopback::run() {
     HANDLE capMmcss = AvSetMmThreadCharacteristicsW(L"Audio", &capTask);
     if (!capMmcss) SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_TIME_CRITICAL);
 
-    while (running_) {
+    streaming = true;
+    reportInit(true);
+    HRESULT fail = S_OK;
+
+    while (running_ && SUCCEEDED(fail)) {
         // A loopback stream raises no event at all while the endpoint is idle,
         // so this wait is only a wake-up. The output clock belongs to the pacer,
         // which pads silence when nothing arrives.
         const DWORD w = WaitForSingleObject(event_, 50);
+        if (w == WAIT_FAILED) {
+            fail = HRESULT_FROM_WIN32(GetLastError());
+            break;
+        }
         if (w != WAIT_OBJECT_0) continue;
 
-        UINT32 packet = 0;
-        while (SUCCEEDED(capture->GetNextPacketSize(&packet)) && packet > 0) {
+        for (;;) {
+            UINT32 packet = 0;
+            hr = capture->GetNextPacketSize(&packet);
+            if (FAILED(hr)) {
+                // AUDCLNT_E_DEVICE_INVALIDATED lands here. Reporting it as a
+                // failure is what sends run() back round to rebuild the stream.
+                fail = hr;
+                break;
+            }
+            if (packet == 0) break;
+
             BYTE* data = nullptr;
             UINT32 frames = 0;
             DWORD status = 0;
-            if (FAILED(capture->GetBuffer(&data, &frames, &status, nullptr, nullptr))) break;
+            hr = capture->GetBuffer(&data, &frames, &status, nullptr, nullptr);
+            if (FAILED(hr)) {
+                fail = hr;
+                break;
+            }
             if (frames > 0) {
                 if (status & AUDCLNT_BUFFERFLAGS_SILENT) {
                     // Emit in chunks: a device period can be longer than the
@@ -235,5 +368,5 @@ inline void WasapiLoopback::run() {
 
     if (capMmcss) AvRevertMmThreadCharacteristics(capMmcss);
     client->Stop();
-    CoUninitialize();
+    return fail;
 }

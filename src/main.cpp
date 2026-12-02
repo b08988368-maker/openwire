@@ -2,6 +2,8 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 
+#include <atomic>
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
@@ -10,6 +12,60 @@
 
 #include "server.h"
 
+namespace {
+
+std::atomic<bool> g_run{true};
+
+BOOL WINAPI CtrlHandler(DWORD type) {
+    if (type == CTRL_C_EVENT || type == CTRL_BREAK_EVENT || type == CTRL_CLOSE_EVENT) {
+        g_run = false;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+// Whole-string integer parse. Returns false on junk, on a trailing suffix, or
+// outside [lo, hi] - the old code called atoi and silently bound 4464 for
+// "-p 70000" because the value was truncated through a uint16_t cast.
+bool ParseInt(const char* s, long lo, long hi, long& out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    errno = 0;
+    const long v = std::strtol(s, &end, 10);
+    if (errno != 0 || end == s || *end != '\0') return false;
+    if (v < lo || v > hi) return false;
+    out = v;
+    return true;
+}
+
+// The panels has no gain control, so this is console-only. Reject non-finite
+// input: a NaN gain multiplied into every sample turns the stream into digital
+// silence with no diagnostic anywhere.
+bool ParseGain(const char* s, float& out) {
+    if (!s || !*s) return false;
+    char* end = nullptr;
+    errno = 0;
+    const double v = std::strtod(s, &end);
+    if (errno != 0 || end == s || *end != '\0' || !std::isfinite(v)) return false;
+    if (v < -60.0 || v > 24.0) return false;
+    out = float(v);
+    return true;
+}
+
+int Usage(const char* why) {
+    if (why) std::fprintf(stderr, "openwire: %s\n", why);
+    std::fprintf(stderr,
+                 "usage: openwire [-p port] [-n name] [-b max-kbps] [-g gain-db]\n"
+                 "  -p, --port     1024..65535   (default 47810)\n"
+                 "  -n, --name     discovery name (default openwire)\n"
+                 "  -b, --max-kbps 6..2000       (default 510)\n"
+                 "  -g, --gain-db  -60..24 dB    (default 0)\n"
+                 "  -h, --help\n");
+    return 2;
+}
+
+}  // namespace
+
 int main(int argc, char** argv) {
     uint16_t port = 47810;
     std::string name = "openwire";
@@ -17,19 +73,34 @@ int main(int argc, char** argv) {
     float gainDb = 0.0f;
 
     for (int i = 1; i < argc; ++i) {
-        if ((!std::strcmp(argv[i], "-p") || !std::strcmp(argv[i], "--port")) && i + 1 < argc) {
-            port = uint16_t(std::atoi(argv[++i]));
-        } else if ((!std::strcmp(argv[i], "-n") || !std::strcmp(argv[i], "--name")) && i + 1 < argc) {
+        const char* a = argv[i];
+        const bool hasValue = (i + 1 < argc);
+        long v = 0;
+
+        if (!std::strcmp(a, "-p") || !std::strcmp(a, "--port")) {
+            if (!hasValue) return Usage("-p needs a value");
+            if (!ParseInt(argv[++i], 1024, 65535, v)) return Usage("port must be 1024..65535");
+            port = uint16_t(v);
+        } else if (!std::strcmp(a, "-n") || !std::strcmp(a, "--name")) {
+            if (!hasValue) return Usage("-n needs a value");
             name = argv[++i];
-        } else if ((!std::strcmp(argv[i], "-b") || !std::strcmp(argv[i], "--max-kbps")) && i + 1 < argc) {
-            cap = uint32_t(std::atoi(argv[++i])) * 1000u;
-        } else if ((!std::strcmp(argv[i], "-g") || !std::strcmp(argv[i], "--gain-db")) && i + 1 < argc) {
-            gainDb = float(std::atof(argv[++i]));
-        } else if (!std::strcmp(argv[i], "-h") || !std::strcmp(argv[i], "--help")) {
-            std::printf("usage: openwire [-p port] [-n name] [-b max-kbps] [-g gain-db]\n");
+            if (name.empty()) return Usage("name must not be empty");
+        } else if (!std::strcmp(a, "-b") || !std::strcmp(a, "--max-kbps")) {
+            if (!hasValue) return Usage("-b needs a value");
+            if (!ParseInt(argv[++i], 6, 2000, v)) return Usage("max-kbps must be 6..2000");
+            cap = uint32_t(v) * 1000u;
+        } else if (!std::strcmp(a, "-g") || !std::strcmp(a, "--gain-db")) {
+            if (!hasValue) return Usage("-g needs a value");
+            if (!ParseGain(argv[++i], gainDb)) return Usage("gain-db must be a finite number in -60..24");
+        } else if (!std::strcmp(a, "-h") || !std::strcmp(a, "--help")) {
+            Usage(nullptr);
             return 0;
+        } else {
+            return Usage("unknown argument");
         }
     }
+
+    SetConsoleCtrlHandler(CtrlHandler, TRUE);
 
     Server server;
     server.setMaxKbps(cap);
@@ -40,14 +111,20 @@ int main(int argc, char** argv) {
     });
 
     if (!server.start(port, name, std::wstring())) {
-        std::fprintf(stderr, "failed to start\n");
+        std::fprintf(stderr, "failed to start on port %u\n", unsigned(port));
         return 1;
     }
 
     std::printf("ready. ctrl-c to stop.\n");
+    std::fflush(stdout);
     uint64_t lastCap = 0;
-    for (;;) {
-        Sleep(5000);
+    int ticks = 0;
+    while (g_run) {
+        Sleep(500);
+        if (!g_run) break;
+        if (++ticks < 10) continue;
+        ticks = 0;
+
         const auto s = server.stats();
         // cap is what the device actually delivered, pad is silence the pacer
         // had to insert, drop is audio capture outran the pacer with. A healthy
@@ -72,4 +149,7 @@ int main(int argc, char** argv) {
                     (unsigned long long)pace.ticks);
         std::fflush(stdout);
     }
+
+    server.stop();
+    return 0;
 }

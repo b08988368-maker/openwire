@@ -1,5 +1,6 @@
 # build output
 build/
+build-main/
 cmake-build-*/
 *.o
 *.obj

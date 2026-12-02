@@ -57,6 +57,9 @@ const wchar_t* kQualityShort[] = {L"64", L"128", L"256", L"510"};
 Server g_server;
 HWND g_hwnd = nullptr;
 ULONG_PTR g_token = 0;
+HICON g_trayIcon = nullptr;
+bool g_trayIconOwned = false;
+UINT g_taskbarCreated = 0;
 
 Font* fTitle = nullptr;
 Font* fSub = nullptr;
@@ -420,9 +423,9 @@ void PaintAll(Graphics& g, int W, int H) {
     for (int i = 0; i < 4; ++i) Pill(g, rQual[i], kQualityShort[i], i == g_quality);
 
     Label(g, L"CAPTURE", RectF(ax, ay + 226, 200, 16));
-    const std::wstring deviceName = g_devices.empty()
-        ? L"no render device"
-        : g_devices[size_t(g_device)].name;
+    const std::wstring deviceName = (g_device >= 0 && g_device < int(g_devices.size()))
+        ? g_devices[size_t(g_device)].name
+        : L"no render device";
     Field(g, rDevice, deviceName, false, kDim, L"\u25BE");
 
     {
@@ -607,6 +610,12 @@ void LoadSettings() {
     if (g_quality < 0 || g_quality > 3) g_quality = 1;
 
     g_device = GetPrivateProfileIntW(L"server", L"device", 0, path.c_str());
+    // A saved index outlives the endpoint it pointed at: unplug a headset and
+    // the list gets shorter than the number on disk. Indexing the vector with it
+    // read past the end while painting and killed the process before the window
+    // was ever drawn. GetPrivateProfileIntW returns UINT, so a huge value also
+    // arrives here as a negative int.
+    if (g_device < 0 || g_device >= int(g_devices.size())) g_device = 0;
 }
 
 void SaveSettings() {
@@ -679,18 +688,25 @@ void ShowDeviceMenu() {
 // ---------------------------------------------------------------- window
 
 void AddTray(HWND hwnd) {
+    if (!g_trayIcon) {
+        g_trayIcon = reinterpret_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
+                                                       MAKEINTRESOURCEW(kIconId),
+                                                       IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+        g_trayIconOwned = g_trayIcon != nullptr;
+        if (!g_trayIcon) g_trayIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    }
     NOTIFYICONDATAW n{};
     n.cbSize = sizeof n;
     n.hWnd = hwnd;
     n.uID = 1;
     n.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
     n.uCallbackMessage = WM_TRAY;
-    n.hIcon = reinterpret_cast<HICON>(LoadImageW(GetModuleHandleW(nullptr),
-                                                 MAKEINTRESOURCEW(kIconId),
-                                                 IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
-    if (!n.hIcon) n.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    n.hIcon = g_trayIcon;
     lstrcpynW(n.szTip, L"OpenWire — wireless audio", 128);
-    Shell_NotifyIconW(NIM_ADD, &n);
+    // The shell refuses NIM_ADD while it is restarting or the tray is full. The
+    // return was discarded, which left a process that hides on close with no
+    // icon to bring it back and no way to reach Quit.
+    if (!Shell_NotifyIconW(NIM_ADD, &n)) PushLog(L"tray icon could not be added");
 }
 
 void RemoveTray(HWND hwnd) {
@@ -702,6 +718,14 @@ void RemoveTray(HWND hwnd) {
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    // Explorer restarting sends this to every top-level window and drops every
+    // tray icon on the way out. Without re-adding here the icon was gone for
+    // good, and the panel hides on close.
+    if (g_taskbarCreated != 0 && msg == g_taskbarCreated) {
+        AddTray(hwnd);
+        return 0;
+    }
+
     switch (msg) {
     case WM_CREATE:
         SetTimer(hwnd, TIMER_UI, 40, nullptr);
@@ -792,7 +816,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
     case WM_TRAY:
         if (lp == WM_LBUTTONDBLCLK) {
-            ShowWindow(hwnd, SW_SHOW);
+            // SW_SHOW on a window that was minimised leaves it minimised: the
+            // panel stayed an off-screen 160x28 rect and the tray icon could not
+            // bring it back. SW_RESTORE clears iconic.
+            ShowWindow(hwnd, SW_RESTORE);
             SetForegroundWindow(hwnd);
         } else if (lp == WM_RBUTTONUP) {
             HMENU menu = CreatePopupMenu();
@@ -805,7 +832,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             const int cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_LEFTALIGN, pt.x, pt.y, 0, hwnd, nullptr);
             DestroyMenu(menu);
             if (cmd == 200) {
-                ShowWindow(hwnd, SW_SHOW);
+                ShowWindow(hwnd, SW_RESTORE);
                 SetForegroundWindow(hwnd);
             } else if (cmd == 201) {
                 g_quitting = true;
@@ -828,6 +855,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         SaveSettings();
         g_server.stop();
         RemoveTray(hwnd);
+        if (g_trayIconOwned && g_trayIcon) {
+            DestroyIcon(g_trayIcon);
+            g_trayIcon = nullptr;
+        }
         KillTimer(hwnd, TIMER_UI);
         PostQuitMessage(0);
         return 0;
@@ -839,6 +870,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetProcessDPIAware();
+
+    // A second copy would start a second server, a second tray icon and a second
+    // writer of settings.ini. Bring the panel that already exists forward instead.
+    HANDLE once = CreateMutexW(nullptr, FALSE, L"Local\\OpenWirePanel");
+    if (once && GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND prev = FindWindowW(L"OpenWireWindow", nullptr)) {
+            ShowWindow(prev, SW_RESTORE);
+            SetForegroundWindow(prev);
+        }
+        return 0;
+    }
+    g_taskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
 
     GdiplusStartupInput input;
     if (GdiplusStartup(&g_token, &input, nullptr) != Ok) return 1;
@@ -882,7 +925,15 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
 
     g_server.setLogger([](const std::string& line) { PushLog(Widen(line)); });
 
-    ShowWindow(g_hwnd, show == 0 ? SW_SHOWNORMAL : show);
+    // A launcher can hand us SW_SHOWMINIMIZED, SW_SHOWMINNOACTIVE or SW_SHOWDEFAULT
+    // (which defers to STARTUPINFO and can also be minimized). Any of those left the
+    // panel hidden in the tray with the server already running, which looks like the
+    // app never started. The panel always opens on screen; the tray icon is for
+    // minimising it later, not for launching it.
+    (void)show;
+    ShowWindow(g_hwnd, SW_SHOWNORMAL);
+    ShowWindow(g_hwnd, SW_RESTORE);
+    SetForegroundWindow(g_hwnd);
     UpdateWindow(g_hwnd);
     UpdateTitle();
 
