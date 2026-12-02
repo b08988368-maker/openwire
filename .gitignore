@@ -1,0 +1,31 @@
+# build output
+build/
+cmake-build-*/
+*.o
+*.obj
+*.pdb
+*.ilk
+
+# android
+android/.gradle/
+android/.kotlin/
+android/build/
+android/app/build/
+android/local.properties
+android/captures/
+*.apk.idsig
+
+# editor / os
+.vscode/
+.idea/
+Thumbs.db
+desktop.ini
+
+# captures
+*.wav
+*.log
+
+# signing material
+android/keystore.properties
+*.jks
+*.keystore

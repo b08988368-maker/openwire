@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Same mark, no tile: used in the app header. Shifted +3/-3 for the same
+     reason as the launcher foreground - the mark is centred in its viewport. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="40dp"
+    android:height="40dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 0.8 about the viewport centre, then +3/-3: the mark lands centred and
+         occupies 60% of the visible area once a launcher masks the 108dp layer
+         down to 72dp. -->
+    <group
+        android:scaleX="0.8"
+        android:scaleY="0.8"
+        android:pivotX="54"
+        android:pivotY="54"
+        android:translateX="3"
+        android:translateY="-3">
+
+        <path
+            android:pathData="M34,74 m-10,0 a10,10 0 1,1 20,0 a10,10 0 1,1 -20,0">
+            <aapt:attr name="android:fillColor">
+                <gradient android:type="linear"
+                    android:startX="24" android:startY="74" android:endX="44" android:endY="64">
+                    <item android:offset="0" android:color="#FF6EE7B7" />
+                    <item android:offset="1" android:color="#FF38BDF8" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <path android:pathData="M34,54 A20,20 0 0 1 54,74" android:strokeWidth="8">
+            <aapt:attr name="android:strokeColor">
+                <gradient android:type="linear"
+                    android:startX="34" android:startY="54" android:endX="54" android:endY="74">
+                    <item android:offset="0" android:color="#FF6EE7B7" />
+                    <item android:offset="1" android:color="#FF38BDF8" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <path android:pathData="M34,42 A32,32 0 0 1 66,74" android:strokeWidth="8">
+            <aapt:attr name="android:strokeColor">
+                <gradient android:type="linear"
+                    android:startX="34" android:startY="42" android:endX="66" android:endY="74">
+                    <item android:offset="0" android:color="#CC6EE7B7" />
+                    <item android:offset="1" android:color="#CC38BDF8" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+        <path android:pathData="M34,30 A44,44 0 0 1 78,74" android:strokeWidth="8">
+            <aapt:attr name="android:strokeColor">
+                <gradient android:type="linear"
+                    android:startX="34" android:startY="30" android:endX="78" android:endY="74">
+                    <item android:offset="0" android:color="#886EE7B7" />
+                    <item android:offset="1" android:color="#8838BDF8" />
+                </gradient>
+            </aapt:attr>
+        </path>
+
+    </group>
+</vector>
