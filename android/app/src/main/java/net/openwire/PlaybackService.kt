@@ -35,6 +35,7 @@ class PlaybackService : Service() {
         const val EXTRA_CODEC = "codec"
         const val EXTRA_CAN_PCM = "canPcm"
         const val EXTRA_NAME = "name"
+    const val EXTRA_MODE = "mode"
 
         private const val CHANNEL_ID = "openwire.playback"
         private const val NOTIFICATION_ID = 41
@@ -143,7 +144,8 @@ class PlaybackService : Service() {
                         kbps = intent.getIntExtra(EXTRA_KBPS, 256000),
                         codec = intent.getIntExtra(EXTRA_CODEC, -1),
                         canPcm = intent.getBooleanExtra(EXTRA_CAN_PCM, true),
-                        name = intent.getStringExtra(EXTRA_NAME) ?: host
+                        name = intent.getStringExtra(EXTRA_NAME) ?: host,
+                        mode = intent.getIntExtra(EXTRA_MODE, 0)
                     )
                 } catch (t: Throwable) {
                     fail(t)
@@ -165,10 +167,20 @@ class PlaybackService : Service() {
     }
 
     private fun start(host: String, tcpPort: Int, udpPort: Int, kbps: Int, codec: Int,
-                      name: String, canPcm: Boolean = true) {
+                      name: String, canPcm: Boolean = true, mode: Int = 0) {
         teardown()
         val gen = generation.incrementAndGet()
         lastError = ""
+
+        // Mode is the latency/robustness trade, and it only moves two numbers:
+        // how many frames the queue holds, and how deep the track buffer runs.
+        // Music keeps the most, game the least.
+        val queueFrames = when (mode) {
+            2 -> 2      // game  - 40 ms
+            1 -> 2      // video - 40 ms
+            else -> 3   // music - 60 ms
+        }
+        val trackFrames = if (mode == 2) 1 else 2
 
         // -1 = let the app choose. No Opus decoder on this device? Take the raw
         // path, which needs no decoder at all.
@@ -215,7 +227,7 @@ class PlaybackService : Service() {
         } catch (_: Throwable) {
         }
 
-        val audio = OpusPlayer(direct = wantPcm, context = applicationContext)
+        val audio = OpusPlayer(direct = wantPcm, context = applicationContext, trackFrames = trackFrames)
         audio.start()
         player = audio
         bufferMs = audio.bufferMs
@@ -224,15 +236,15 @@ class PlaybackService : Service() {
         // The callback needs the buffer it belongs to for the stats readout;
         // a local var keeps that from being a self-referencing initialiser.
         var buffer: JitterBuffer? = null
-        val handler: (ByteArray?, Int) -> Unit = { frame, trim ->
-            audio.push(frame, trim)
+        val handler: (ByteArray?) -> Unit = { frame ->
+            audio.push(frame)
             level = audio.level
             buffer?.let {
                 lostFrames = it.lost
                 bufferedFrames = it.held()
             }
         }
-        val jb = JitterBuffer(onFrame = handler)
+        val jb = JitterBuffer(onFrame = handler, targetFrames = queueFrames)
         buffer = jb
         jitter = jb
         jb.start()
@@ -294,7 +306,7 @@ class PlaybackService : Service() {
                 } else {
                     lastError = "opus decoded silence - switched to direct"
                 }
-                start(host, tcpPort, udpPort, kbps, 1, name, canPcm = false)
+                start(host, tcpPort, udpPort, kbps, 1, name, canPcm = false, mode = mode)
             }, "openwire-probe").start()
         }
     }

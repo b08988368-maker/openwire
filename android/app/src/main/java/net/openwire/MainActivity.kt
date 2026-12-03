@@ -38,10 +38,12 @@ class MainActivity : Activity() {
     private lateinit var connectBtn: TextView
     private lateinit var disconnect: TextView
     private lateinit var scanAction: TextView
-    private lateinit var qualityHint: TextView
+    private lateinit var modeHint: TextView
+    private lateinit var qualityBlock: LinearLayout
 
     private val pills = mutableListOf<TextView>()
     private val codecPills = mutableListOf<TextView>()
+    private val modePills = mutableListOf<TextView>()
     private val rows = mutableListOf<LinearLayout>()
     private val dots = mutableListOf<View>()
 
@@ -49,6 +51,7 @@ class MainActivity : Activity() {
     private var selected = -1
     private var qualityIndex = 2                     // 256 kbps
     private var codecIndex = 1                       // 0 opus, 1 direct
+    private var modeIndex = 0                        // 0 music, 1 video, 2 game
     private var scanning = false
 
     private var cBg = 0
@@ -65,6 +68,7 @@ class MainActivity : Activity() {
 
     private val qualities = intArrayOf(64000, 128000, 256000, 510000)
     private val qualityNames = arrayOf("64", "128", "256", "510")
+    private val modeNames = arrayOf("Music", "Video", "Game")
 
     private val handler = Handler(Looper.getMainLooper())
     private val tick = object : Runnable {
@@ -240,41 +244,53 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
-        // --------------------------------------------------------- quality
-        root.addView(label("QUALITY", 10f, cDim, bold = true).apply { letterSpacing = 0.2f },
-            LinearLayout.LayoutParams(
-                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(24) })
+        // ----------------------------------------------------------- tuning
+        // One panel instead of four floating sections: the controls read as a
+        // single block of settings, and the dividers make the grouping obvious
+        // at a glance instead of leaving the eye to find the section headers.
+        val panel = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dp(16), dp(16), dp(16), dp(16))
+            background = card(20, cCard, cStroke)
+        }
+        root.addView(panel, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(24) })
 
-        val qualityRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        for (i in qualities.indices) {
-            val pillView = label(qualityNames[i], 13f, cDim, bold = true).apply {
+        // ------------------------------------------------------------- mode
+        val modeBlock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        modeBlock.addView(label("MODE", 10f, cDim, bold = true).apply { letterSpacing = 0.2f })
+
+        val modeRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (i in modeNames.indices) {
+            val pillView = label(modeNames[i], 13f, cDim, bold = true).apply {
                 gravity = Gravity.CENTER
                 setPadding(0, dp(11), 0, dp(11))
                 setOnClickListener {
-                    qualityIndex = i
+                    modeIndex = i
                     paintQuality()
                 }
             }
-            pills.add(pillView)
-            qualityRow.addView(pillView, LinearLayout.LayoutParams(
+            modePills.add(pillView)
+            modeRow.addView(pillView, LinearLayout.LayoutParams(
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
-            ).apply { rightMargin = if (i < qualities.size - 1) dp(8) else 0 })
+            ).apply { rightMargin = if (i < modeNames.size - 1) dp(8) else 0 })
         }
-        root.addView(qualityRow, LinearLayout.LayoutParams(
+        modeBlock.addView(modeRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
-        qualityHint = label("kbps \u00B7 256 is transparent for music", 10.5f, cFaint).apply {
-            setPadding(dp(2), dp(9), 0, 0)
-        }
-        root.addView(qualityHint)
+        panel.addView(modeBlock)
 
         // ----------------------------------------------------------- codec
-        root.addView(label("CODEC", 10f, cDim, bold = true).apply { letterSpacing = 0.2f },
+        panel.addView(divider(), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
+        ).apply { topMargin = dp(16) })
+
+        panel.addView(label("CODEC", 10f, cDim, bold = true).apply { letterSpacing = 0.2f },
             LinearLayout.LayoutParams(
                 ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(22) })
+            ).apply { topMargin = dp(16) })
 
         val codecRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
         for (i in 0 until 2) {
@@ -291,12 +307,51 @@ class MainActivity : Activity() {
                 0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
             ).apply { rightMargin = if (i == 0) dp(8) else 0 })
         }
-        root.addView(codecRow, LinearLayout.LayoutParams(
+        panel.addView(codecRow, LinearLayout.LayoutParams(
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
-        root.addView(label("Direct is raw pcm: no decoder, lowest latency, needs a clean lan",
-            10.5f, cFaint).apply { setPadding(dp(2), dp(9), 0, 0) })
+        // --------------------------------------------------------- quality
+        // Hidden while Direct is chosen: raw pcm ignores the bitrate, so four
+        // pills that do nothing are four pills of noise on the screen. The
+        // divider lives inside the block so hiding it hides the rule with it.
+        qualityBlock = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+        qualityBlock.addView(divider(), LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, dp(1)
+        ).apply { topMargin = dp(16) })
+        qualityBlock.addView(label("QUALITY", 10f, cDim, bold = true).apply { letterSpacing = 0.2f },
+            LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.WRAP_CONTENT, ViewGroup.LayoutParams.WRAP_CONTENT
+            ).apply { topMargin = dp(16) })
+
+        val qualityRow = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
+        for (i in qualities.indices) {
+            val pillView = label(qualityNames[i], 13f, cDim, bold = true).apply {
+                gravity = Gravity.CENTER
+                setPadding(0, dp(11), 0, dp(11))
+                setOnClickListener {
+                    qualityIndex = i
+                    paintQuality()
+                }
+            }
+            pills.add(pillView)
+            qualityRow.addView(pillView, LinearLayout.LayoutParams(
+                0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f
+            ).apply { rightMargin = if (i < qualities.size - 1) dp(8) else 0 })
+        }
+        qualityBlock.addView(qualityRow, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ).apply { topMargin = dp(10) })
+
+        panel.addView(qualityBlock, LinearLayout.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
+        ))
+
+        // One line under the whole panel instead of a caption under every row:
+        // it states exactly what the three choices add up to, and it updates as
+        // they change, so nothing on the panel needs a paragraph.
+        modeHint = label("", 10.5f, cFaint).apply { setPadding(dp(2), dp(12), 0, 0) }
+        panel.addView(modeHint)
 
         // --------------------------------------------------------- actions
         connectBtn = label("Connect", 15.5f, getColor(R.color.on_accent), bold = true).apply {
@@ -371,6 +426,7 @@ class MainActivity : Activity() {
         if (!autoHost.isNullOrEmpty()) {
             manual.setText(autoHost)
             if (intent.hasExtra("codec")) codecIndex = intent.getIntExtra("codec", codecIndex)
+            if (intent.hasExtra("mode")) modeIndex = intent.getIntExtra("mode", modeIndex)
             if (intent.hasExtra("kbps")) {
                 val want = intent.getIntExtra("kbps", 0)
                 val idx = qualities.indexOf(want)
@@ -598,10 +654,27 @@ class MainActivity : Activity() {
             }
         }
 
-        qualityHint.text = if (direct) {
-            "bitrate does not apply \u00B7 raw pcm is 1536 kbps"
-        } else {
-            "kbps \u00B7 256 is transparent for music"
+        qualityBlock.visibility = if (direct) View.GONE else View.VISIBLE
+
+        val queueMs = if (modeIndex == 0) 60 else 40
+        val trackMs = if (modeIndex == 2) 20 else 40
+        modeHint.text = modeNames[modeIndex].lowercase() +
+            " \u00B7 " + queueMs + " ms queue \u00B7 " + trackMs + " ms track \u00B7 " +
+            if (direct) "raw pcm" else qualityNames[qualityIndex] + " kbps opus"
+
+        modePills.forEachIndexed { i, pillView ->
+            val on = i == modeIndex
+            pillView.setTextColor(if (on) getColor(R.color.on_accent) else cDim)
+            pillView.background = GradientDrawable().apply {
+                cornerRadius = dp(13).toFloat()
+                if (on) {
+                    orientation = GradientDrawable.Orientation.LEFT_RIGHT
+                    colors = intArrayOf(cAccent, cAccent2)
+                } else {
+                    setColor(cCard)
+                    setStroke(dp(1f).toInt(), cStroke)
+                }
+            }
         }
     }
 
@@ -631,6 +704,7 @@ class MainActivity : Activity() {
                 putExtra(PlaybackService.EXTRA_KBPS, qualities[qualityIndex])
                 putExtra(PlaybackService.EXTRA_CODEC, if (direct) 1 else 0)
                 putExtra(PlaybackService.EXTRA_CAN_PCM, picked?.hasPcm ?: true)
+        putExtra(PlaybackService.EXTRA_MODE, modeIndex)
                 putExtra(PlaybackService.EXTRA_NAME, name)
             }
         )
@@ -659,6 +733,8 @@ class MainActivity : Activity() {
             setColor(fill)
             setStroke(dp(1f).toInt(), strokeColor)
         }
+
+    private fun divider(): View = View(this).apply { setBackgroundColor(cStroke) }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
     private fun dp(value: Float): Float = value * resources.displayMetrics.density

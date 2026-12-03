@@ -2,6 +2,7 @@ package net.openwire
 
 import android.content.Context
 import android.net.wifi.WifiManager
+import android.os.SystemClock
 import java.io.BufferedInputStream
 import java.io.DataInputStream
 import java.io.IOException
@@ -23,7 +24,6 @@ const val FRAME_MS = 20
 const val UDP_PORT_OFFSET = 2
 
 /** Hard floor on the jitter buffer ceiling, in frames. 25 = 500 ms. */
-private const val MIN_CEILING = 6
 
 data class ServerInfo(
     val name: String,
@@ -162,7 +162,8 @@ class Discovery(private val appContext: Context) {
  */
 class JitterBuffer(
     private val frameMs: Int = FRAME_MS,
-    private val onFrame: (ByteArray?, Int) -> Unit
+    private val targetFrames: Int = 2,
+    private val onFrame: (ByteArray?) -> Unit
 ) {
     private val lock = Object()
     private val frames = TreeMap<Long, ByteArray>()
@@ -173,11 +174,13 @@ class JitterBuffer(
     private var nextSeq = -1L
     private var wrapBase = 0L
     private var lastRaw = -1L
+    private var startupUntil = 0L
+    private var lastStartupTrim = 0L
     private var sinceGap = 0
     private var last: ByteArray? = null
 
-    /** Frames held before playback starts. 2 = 40 ms. */
-    @Volatile var target = 2
+    /** Frames held before playback starts. Set by the latency mode. */
+    @Volatile var target = targetFrames
         private set
 
     @Volatile var lost = 0L
@@ -226,14 +229,30 @@ class JitterBuffer(
             if (frames.containsKey(seq)) return     // duplicate
             frames[seq] = data
 
-            // A buffer that may only ever grow is a buffer whose latency only
-            // ever grows: one GC pause or one AudioTrack stall while on a slow
-            // output route and the queue stays seconds deep for the rest of the
-            // session. Overflow means the link outran playback, so cut the queue
-            // back to target in one step - a single skip - and then leave it
-            // alone. Trimming one frame per push turns every burst into a
-            // continuous skip: on this link that discarded half the stream.
-            val ceiling = maxOf(MIN_CEILING, target + 6)
+            // Opening burst drain, see run(). Only runs for the first couple of
+            // seconds of playback, so the only audio it removes is the part the
+            // listener has not heard yet.
+            if (startupUntil > 0L) {
+                val now = SystemClock.elapsedRealtime()
+                if (now < startupUntil && frames.size > target &&
+                    now - lastStartupTrim > 80
+                ) {
+                    val k = frames.firstKey()
+                    frames.remove(k)
+                    nextSeq = k + 1
+                    lost++
+                    trimmed++
+                    lastStartupTrim = now
+                }
+            }
+
+            // Nothing is dropped here. Every correction in this buffer is a cut
+            // in the waveform, and a cut is what a listener hears on music: the
+            // ceiling trim fired 30 times in 90 s on this link, each one removing
+            // up to 140 ms at once. The queue is allowed to sit wherever the link
+            // puts it. Only a pathological overflow is cleared, and by then the
+            // stream has stalled, not jittered.
+            val ceiling = 75  // 1.5 s
             if (frames.size > ceiling) {
                 var drop = frames.size - target
                 while (drop > 0 && frames.isNotEmpty()) {
@@ -252,13 +271,13 @@ class JitterBuffer(
     /** Widen the buffer when the link proves it needs it, give it back when it does not. */
     fun noteGap() {
         sinceGap = 0
-        if (target < 4) target++
+        if (target < targetFrames + 2) target++
     }
 
     /** One good frame. After 3 s clean, hand a millisecond of latency back. */
     private fun decay() {
         sinceGap++
-        if (sinceGap > 150 && target > 2) {
+        if (sinceGap > 150 && target > targetFrames) {
             target--
             sinceGap = 0
         }
@@ -292,14 +311,24 @@ class JitterBuffer(
                         idle = true
                     } else {
                         playing = true
+                        // The opening burst after the handshake can land far
+                        // deeper than target, and because playback consumes
+                        // exactly what arrives, that depth is kept for the whole
+                        // session - 480 ms in one measured run. Draining it while
+                        // the stream is still opening costs nothing; doing it
+                        // mid-song is the cut a listener hears.
+                        startupUntil = SystemClock.elapsedRealtime() + 2500
                     }
                 }
 
                 if (playing) {
                     val key = frames.keys.firstOrNull()
                     if (key == null) {
-                        // Starved: silence keeps the track's clock running.
-                        out = null
+                        // Starved between bursts. A 20 ms hole of silence is heard
+                        // as a grain on music, so hold the last frame instead: the
+                        // track clock still advances by exactly one frame, and a
+                        // repeated block is far less audible than a gap.
+                        out = last
                         starved++
                     } else if (key <= nextSeq) {
                         out = frames.remove(key)
@@ -334,23 +363,16 @@ class JitterBuffer(
 
             if (idle) continue
 
-            // Clock drift between the sender and the output device is what makes
-            // the queue grow: playback consumes exactly what arrives, so a few
-            // ppm of difference is a queue that only gets deeper. Dropping a whole
-            // frame to correct it is a skip you can hear. Shaving a few samples is
-            // not: 4 bytes is one stereo sample, so 8 bytes is 0.2 % - about three
-            // cents - and it walks the queue back at ~2 ms per second.
-            var trim = 0
-            if (out != null) {
-                trim = when (held() - target) {
-                    in Int.MIN_VALUE..0 -> 0
-                    1 -> 8
-                    2 -> 16
-                    else -> 24
-                }
-            }
-
-            onFrame(out, trim)
+            // AudioTrack.write blocks once its buffer is full, and that blocking
+            // is what paces this loop: no wall-clock timer, no drift. A null frame
+            // writes silence, which also takes exactly frameMs of track time, so
+            // there is nothing to sleep for here.
+            //
+            // Nothing is ever cut out of a frame here. Trimming a few bytes off
+            // every frame to drain the queue splices the waveform 50 times a
+            // second, which is heard as a buzz - the queue is controlled at the
+            // ceiling instead, where one dropped frame is a skip and not a tone.
+            onFrame(out)
         }
     }
 }

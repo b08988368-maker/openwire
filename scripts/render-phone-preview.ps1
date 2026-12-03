@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
 $W = 1080
-$H = 2400
+$H = 3080
 
 $bg       = [System.Drawing.Color]::FromArgb(255, 6, 8, 11)
 $card     = [System.Drawing.Color]::FromArgb(255, 13, 18, 24)
@@ -252,41 +252,68 @@ Round-Rect $field 42 $card $fpen | Out-Null
 $fpen.Dispose()
 Text "or type an address" 108 1518 900 114 42 $faint $styleReg "Near"
 
-# ----------------------------------------------------------------- quality
-Text "QUALITY" 60 1722 400 60 30 $dim $styleBold "Near"
+# ----------------------------------------------------------------- tuning
+# One card holding MODE / CODEC / QUALITY with rules between them, then a
+# single line that states what the three choices add up to. Mirrors the panel
+# built in MainActivity.onCreate.
+$panelRect = New-Object System.Drawing.RectangleF 60, 1716, 960, 915
+$panelPen = New-Object System.Drawing.Pen $stroke, 3
+Round-Rect $panelRect 60 $card $panelPen | Out-Null
+$panelPen.Dispose()
 
-$pw = 222.0
-$labels = @("64", "128", "256", "510")
-for ($i = 0; $i -lt 4; $i++) {
-    $px = 60 + $i * 246
-    $r = New-Object System.Drawing.RectangleF $px, 1800, $pw, 120
-    if ($i -eq 2) {
-        Gradient-Pill $r 39
-        Text $labels[$i] $px 1800 $pw 120 39 $onAccent $styleBold "Center"
-    } else {
-        $pen = New-Object System.Drawing.Pen $stroke, 3
-        Round-Rect $r 39 $card $pen | Out-Null
-        $pen.Dispose()
-        Text $labels[$i] $px 1800 $pw 120 39 $dim $styleBold "Center"
+$innerX = 108
+$innerW = 864
+
+function Rule([float]$y) {
+    $b = New-Object System.Drawing.SolidBrush $stroke
+    $g.FillRectangle($b, $innerX, $y, $innerW, 3)
+    $b.Dispose()
+}
+
+function Pill-Row($names, [float]$y, [int]$on) {
+    $gap = 24
+    $w = ($innerW - $gap * ($names.Count - 1)) / $names.Count
+    for ($i = 0; $i -lt $names.Count; $i++) {
+        $px = $innerX + $i * ($w + $gap)
+        $r = New-Object System.Drawing.RectangleF $px, $y, $w, 108
+        if ($i -eq $on) {
+            Gradient-Pill $r 39
+            Text $names[$i] $px $y $w 108 39 $onAccent $styleBold "Center"
+        } else {
+            $pen = New-Object System.Drawing.Pen $stroke, 3
+            Round-Rect $r 39 $card $pen | Out-Null
+            $pen.Dispose()
+            Text $names[$i] $px $y $w 108 39 $dim $styleBold "Center"
+        }
     }
 }
 
-$hint = "kbps " + $dot + " 256 is transparent for music"
-Text $hint 66 1947 600 54 31.5 $faint $styleReg "Near"
+Text "MODE" $innerX 1764 $innerW 42 30 $dim $styleBold "Near"
+Pill-Row @("Music", "Video", "Game") 1836 0
+
+Rule 1992
+Text "CODEC" $innerX 2043 $innerW 42 30 $dim $styleBold "Near"
+Pill-Row @("Opus", "Direct") 2115 1
+
+Rule 2271
+Text "QUALITY" $innerX 2322 $innerW 42 30 $dim $styleBold "Near"
+Pill-Row @("64", "128", "256", "510") 2394 2
+
+$summary = "video " + $dot + " 40 ms queue " + $dot + " 40 ms track " + $dot + " raw pcm"
+Text $summary $innerX 2538 $innerW 54 31.5 $faint $styleReg "Near"
 
 # ------------------------------------------------------------------ action
-$btn = New-Object System.Drawing.RectangleF 60, 2046, 960, 168
+$btn = New-Object System.Drawing.RectangleF 60, 2703, 960, 168
 Gradient-Pill $btn 54
-Text "Connect" 60 2046 960 168 46.5 $onAccent $styleBold "Center"
+Text "Connect" 60 2703 960 168 46.5 $onAccent $styleBold "Center"
 
-Text "Disconnect" 60 2259 960 60 39 $dim $styleBold "Center"
+Text "Disconnect" 60 2916 960 66 39 $dim $styleBold "Center"
 
 # ------------------------------------------------------------------ footer
-$footer = "openwire 1.0  " + $dot + "  udp + jitter buffer"
-Mono $footer 60 2340 960 48 27 $faint "Center"
+$footer = "openwire 2.0  " + $dot + "  udp + jitter buffer"
+Mono $footer 60 2990 960 48 27 $faint "Center"
 
 $g.Dispose()
 $out = "$repo\docs\phone-ui.png"
 $bmp.Save($out, [System.Drawing.Imaging.ImageFormat]::Png)
 $bmp.Dispose()
-"rendered: $out  ${W}x${H}"

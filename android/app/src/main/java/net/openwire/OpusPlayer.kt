@@ -37,12 +37,12 @@ class OpusPlayer(
     private val rate: Int = SAMPLE_RATE,
     private val channels: Int = CHANNELS,
     private val direct: Boolean = false,
-    private val context: Context? = null
+    private val context: Context? = null,
+    private val trackFrames: Int = SHALLOW_FRAMES
 ) {
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
     private var presentationUs = 0L
-    private var trimNext = 0
     private var frameSamples = rate * FRAME_MS / 1000
     private var frameBytes = frameSamples * channels * 2
     private var silence = ByteArray(frameBytes)
@@ -127,7 +127,7 @@ class OpusPlayer(
         // so the listener pays that as delay. setBufferSizeInFrames() lowers the
         // running target without rebuilding the track. A fast track can hold one
         // frame; the mixer path needs two to survive a scheduling hiccup.
-        val shallow = frameSamples * (if (wired) 1 else SHALLOW_FRAMES)
+        val shallow = frameSamples * (if (wired) 1 else trackFrames)
         val got = try {
             player.setBufferSizeInFrames(shallow)
         } catch (_: Throwable) {
@@ -187,7 +187,7 @@ class OpusPlayer(
         return builder.build()
     }
 
-    fun push(packet: ByteArray?, trim: Int = 0) {
+    fun push(packet: ByteArray?) {
         val player = track ?: return
         if (released) return
 
@@ -211,10 +211,7 @@ class OpusPlayer(
                 // A short or oversized frame would desync the track clock, so
                 // anything that is not exactly one frame becomes silence.
                 if (packet.size == frameBytes) {
-                    // `trim` is the queue-drain nudge: a few bytes off the tail,
-                    // never enough to be heard as anything but a hair of pitch.
-                    val n = (packet.size - trim.coerceIn(0, 32)).coerceAtLeast(0)
-                    player.write(packet, 0, n)
+                    player.write(packet, 0, packet.size)
                     level = rms(packet)
                 } else {
                     player.write(silence, 0, silence.size)
@@ -222,7 +219,6 @@ class OpusPlayer(
                 return
             }
 
-            trimNext = trim
 
             val decoder = codec ?: return
             val inIndex = decoder.dequeueInputBuffer(2_000)
@@ -263,9 +259,7 @@ class OpusPlayer(
                 buffer.limit(info.offset + info.size)
                 val pcm = ByteArray(info.size)
                 buffer.get(pcm)
-                val drop = trimNext.coerceIn(0, 32)
-                trimNext = 0
-                player.write(pcm, 0, (pcm.size - drop).coerceAtLeast(0))
+                player.write(pcm, 0, pcm.size)
                 val l = rms(pcm)
                 level = l
                 if (l > peak) peak = l
