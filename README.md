@@ -21,7 +21,7 @@ If no server shows up, the panel header prints the address to type in by hand.
 
 ## Delay
 
-Measured end to end on the PC side of the headphone jack, on this machine:
+Typical delay, measured at the headphone jack on the PC. Numbers move a little with the audio device and the CPU:
 
 | stage | ms |
 |---|---|
@@ -30,7 +30,7 @@ Measured end to end on the PC side of the headphone jack, on this machine:
 | phone jitter buffer | 40-60 |
 | AudioTrack buffer | 40 |
 
-About 120 ms total. Bluetooth adds 150-250 ms on top and no software can take that away. Wired headphones or the phone speaker are much lower.
+Around 120 ms total. Bluetooth adds 150-250 ms on top and no software can take that away. Wired headphones or the phone speaker are much lower.
 
 The jitter buffer stays shallow by shaving a few samples off each frame (0.2-0.6%) when it is running deep, instead of dropping whole frames. Same effect on the queue, no click.
 
@@ -80,7 +80,7 @@ data       12 byte header + payload, one datagram per frame
 - Send backlog capped at 4 frames instead of 5, so a capture burst cannot bank 100 ms.
 - Jitter buffer capped and walked down to target. Before this it could only grow, so one stall set the delay for the whole session.
 - Queue drains by resampling, not by dropping frames. Dropping was audible.
-- 10 ms frames were tried and reverted. Halving the frame halved the buffer in milliseconds, and the Wi-Fi link could not hold it.
+- 10 ms frames are not used. Halving the frame halves the buffer in milliseconds, and most Wi-Fi links cannot hold a window that shallow.
 - Low-latency AudioTrack on wired and speaker output; the plain path stays on Bluetooth, where the fast track only causes underruns.
 - Phone log line now reports `late`, `trim`, `hole`, `starve`, `pop` next to the counters, so a bad stream can be traced to one stage.
 
