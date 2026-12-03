@@ -15,7 +15,7 @@ Plays your PC's audio on your phone over the local network. Windows server, Andr
 
 1. Run `openwire-gui.exe`. Allow it through the firewall on the Private profile, TCP and UDP, ports 47810-47811.
 2. Press **Start**.
-3. Install `OpenWire-1.7.apk` on the phone, open it, pick the server, **Connect**.
+3. Install `OpenWire-2.0.apk` on the phone, open it, pick the server, **Connect**.
 
 If no server shows up, the panel header prints the address to type in by hand.
 
@@ -27,12 +27,22 @@ Typical delay, measured at the headphone jack on the PC. Numbers move a little w
 |---|---|
 | capture buffer | 22 |
 | server send backlog | 10 |
-| phone jitter buffer | 40-60 |
+| phone jitter buffer | 40-80 |
 | AudioTrack buffer | 40 |
 
-Around 120 ms total. Bluetooth adds 150-250 ms on top and no software can take that away. Wired headphones or the phone speaker are much lower.
+Around 110-150 ms total. Bluetooth adds 150-250 ms on top and no software can take that away. Wired headphones or the phone speaker are much lower.
 
-The jitter buffer stays shallow by shaving a few samples off each frame (0.2-0.6%) when it is running deep, instead of dropping whole frames. Same effect on the queue, no click.
+Nothing is cut out of a frame once playback has started. Trimming a few bytes off each frame to drain the queue splices the waveform 50 times a second, which is heard as a buzz; dropping whole frames is heard as a skip. The queue is set when the stream opens and left alone. A frame that never arrives is filled by repeating the previous one, because a silence hole is more audible than a repeat.
+
+## Modes
+
+| mode | queue | track buffer | use |
+|---|---|---|---|
+| Music | 60 ms | 40 ms | music; the queue may grow if the link is lossy |
+| Video | 40 ms | 40 ms | video; the queue may grow |
+| Game | 40 ms, pinned | 40 ms | games, lowest delay; music can crackle because the queue never grows |
+
+The mode is read when the stream opens, so set it before pressing Connect.
 
 ## Build the server
 
@@ -74,15 +84,14 @@ data       12 byte header + payload, one datagram per frame
   0..3 seq   4..7 timestamp ms   8..9 length   10..11 flags
 ```
 
-## Changes in 1.7
+## Changes in 2.0
 
-- Capture buffer cut from 60 ms to 20 ms. It was the biggest single delay on the PC.
-- Send backlog capped at 4 frames instead of 5, so a capture burst cannot bank 100 ms.
-- Jitter buffer capped and walked down to target. Before this it could only grow, so one stall set the delay for the whole session.
-- Queue drains by resampling, not by dropping frames. Dropping was audible.
-- 10 ms frames are not used. Halving the frame halves the buffer in milliseconds, and most Wi-Fi links cannot hold a window that shallow.
-- Low-latency AudioTrack on wired and speaker output; the plain path stays on Bluetooth, where the fast track only causes underruns.
-- Phone log line now reports `late`, `trim`, `hole`, `starve`, `pop` next to the counters, so a bad stream can be traced to one stage.
+- Three presets: Music, Video, Game. They only move the queue depth; the audio path is identical in all three.
+- The queue no longer trims or shaves during playback. Both were audible on music: a shave is a splice at the frame boundary, a trim is a skip.
+- A starved frame repeats the previous one instead of writing silence, so a short Wi-Fi stall is a repeat and not a hole.
+- The UDP receive thread runs at audio priority. A late socket read was the reason the queue had to sit 80 ms deep.
+- The AudioTrack buffer has a floor of two frames. One frame underruns on a Bluetooth route and the stream breaks up.
+- The panel groups MODE, CODEC and QUALITY in one card with a single live summary line.
 
 ## Notes
 
