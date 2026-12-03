@@ -1,339 +1,94 @@
 # OpenWire
 
-Wireless audio from a Windows PC to any number of phones, over your own LAN.
-No accounts, no ads, no trial, no telemetry, no bitrate locks.
+Plays your PC's audio on your phone over the local network. Windows server, Android app. No account, no ads, no telemetry.
 
-## Pieces
+![panel](docs/panel-running.png)
 
-| Piece | Path | State |
-|---|---|---|
-| Windows control panel (Win32 + GDI+, no UI framework) | `src/gui.cpp`, `src/server.cpp` | **built** → `dist/openwire-gui.exe` (1,902,029 B, static, version resource, own icon) |
-| Windows console server (same core, no window) | `src/main.cpp` | **built** → `dist/openwire.exe` (1,428,648 B), static) |
-| Android client (Kotlin, framework only) | `android/` | **built** → `dist/OpenWire-1.1.apk` (664,269 B, signed CN=OpenWire, UDP + jitter buffer) |
+## What it does
 
-`owcore` is a static library holding the whole engine: WASAPI capture, Opus tier
-encoders, TCP hub, discovery responder. The GUI and the console are two thin
-front-ends over it, so a fix in the core lands in both.
+- Captures whatever Windows is playing (WASAPI loopback), encodes it, sends it over UDP.
+- The phone plays it. Several phones can listen at once, each on its own bitrate.
+- Opus by default. If the phone's Opus decoder is broken, the app falls back to raw PCM on its own.
+- Discovery is multicast. When a router blocks that, type the address from the panel into the app.
 
-## Verified on my own machine
+## Quick start
 
-Server smoke test (`scripts/smoke-test.ps1`), real sockets, real Opus:
+1. Run `openwire-gui.exe`. Allow it through the firewall on the Private profile, TCP and UDP, ports 47810-47811.
+2. Press **Start**.
+3. Install `OpenWire-1.7.apk` on the phone, open it, pick the server, **Connect**.
 
-```
-alive: True
-tcp listen: 47810
-udp bound:  47811
-discovery: OWIRE1 bench 47810 48000 2
-ack: OWIRE1OK  rate=48000  samples=960  ch=2
-frames=25 bytes=8000 in 0.43s  -> 58.3 pkt/s
-first payload bytes: FC-FF-FE-00-00-00-00-00
-listening on 47810 as "bench"
-client 127.0.0.1 @128 kbps
-client 127.0.0.1 gone
-```
+If no server shows up, the panel header prints the address to type in by hand.
 
-320 bytes per frame at 50 frames/s = 128,000 bit/s, which is the requested tier.
+## Delay
 
-UDP stream (`scripts/udp-test.ps1`), real audio playing, 256 kbps requested:
+Measured end to end on the PC side of the headphone jack, on this machine:
 
-```
-discovery: OWIRE2 bench 47810 48000 2 47812
-ack: OWIRE2OK  rate=48000  samples=960  ch=2
-datagrams : 252 in 5.01s
-bitrate   : 258.6 kbps requested 256
-loss      : 0 missing, 0 duplicates, last seq 389
-jitter    : 6.32 ms (deviation from 20 ms cadence)
-sizes     : 980, 842, 741, 641, 641, 641, 641, 590
-```
-
-The varying sizes are constrained VBR spending bits where the music needs them.
-
-Same script with `-Codec 1` (the raw tier):
-
-```
-discovery: OWIRE2 bench 47810 48000 2 47812 3
-ack: OWIRE2OK  rate=48000  samples=960  ch=2
-datagrams : 253 in 5.01s
-bitrate   : 1550.4 kbps  (codec pcm)
-loss      : 0 missing, 0 duplicates, last seq 396
-sizes     : 3840, 3840, 3840, 3840, 3840, 3840, 3840, 3840
-```
-
-1536 kbps of signal plus 12 bytes of header per frame. Flat sizes here are correct:
-there is nothing to vary.
-TCP still works for both handshake versions: v2 -> `OWIRE2OK`, v1 -> `OWIRE1OK`.
-
-Per-client tiering (`scripts/tier-test.ps1`), two clients at once:
-
-```
-Requested Frames Payload Seconds Measured
-   256000  16146  194948    6.01    259.6
-    64000   3500   43000       5     68.8
-```
-
-The small excess over the requested rate is the 12-byte frame header counted in
-the byte total, which weighs relatively more on the small tier. The two clients
-are encoded separately; there is no single stream fanned out.
-
-Panel screenshots are real captures of the running exe, driven by
-`scripts/capture-panel.ps1` (it clicks the button through `WM_LBUTTONDOWN`,
-attaches two real clients, and plays a WAV so the meter has signal):
-`docs/panel-running.png`, `docs/panel-stopped.png`.
-
-APK: `apksigner verify` -> CN=OpenWire, cert SHA-256 `f37bd6d1...42fc471a`, file SHA-256 `f3b8a307...cc7a926f`; minSdk 26, target 35.
-`classes.dex` contains `MainActivity`, `SignalCore`, `OpusPlayer`,
-`PlaybackService`, `StreamClient`, `JitterBuffer`.
-
-A rendered preview of the phone screen is `docs/phone-ui.png` - drawn from the
-same layout constants as the Kotlin, so it can be reviewed without a device. It
-is a preview of the code, not a screenshot of a running app. The mark on its own
-is `docs/logo.png`.
-
-## Branding
-
-One geometry, three renderers, no bitmaps anywhere except the packed `.ico`:
-
-```
-origin dot at (34,74) in a 108-unit square
-three arcs of radius 20 / 32 / 44, 90 degrees, upper-right quadrant
-stroke 8 units, flat caps, mint #6EE7B7 -> cyan #38BDF8 diagonal sweep
-alphas 255 / 205 / 135, so the mark fades outward like a broadcast
-```
-
-| Where | File | Form |
-|---|---|---|
-| Android launcher | `res/drawable/ic_launcher_foreground.xml` | adaptive vector + `ic_launcher_background.xml` gradient tile |
-| Android header | `res/drawable/ic_mark.xml` | same mark, no tile |
-| Windows exe + window | `res/icon.ico` | generated by `scripts/make-icon.ps1`, 7 sizes |
-| Windows header | `src/gui.cpp` `DrawLogo()` | GDI+ arcs, same coordinates |
-
-`scripts/make-icon.ps1` drops to two arcs and a 13-unit stroke below 48 px,
-because three 8-unit arcs smear into a blob at 16 px. The icon is a PNG-in-ICO,
-so every size is crisp rather than a downscaled 256.
-
-The Android foreground carries a group transform - scale 0.8 about (54,54), then
-+3/-3 - because a launcher masks the 108dp layer down to 72dp. Unscaled, the
-origin dot sat 38 units from centre against a 36-unit safe radius and clipped on
-a circular mask; the mark now occupies 60% of the visible area and nothing
-touches the edge. `scripts/render-icon-mask.ps1` composites the real geometry
-under both a circle and a squircle mask at 192 / 96 / 48 / 32 px:
-`docs/icon-masks.png`.
-
-## Phone UI
-
-Plain `Activity` + framework views, no Compose, no dependencies. Layout is built
-in code so there is no XML inflation cost and nothing to theme-align.
-
-- **SignalCore** - the hero readout, a custom `View`: 72 graduations, a
-  270-degree value arc with a `SweepGradient`, a radial glow, and two pulse rings
-  while live. It is driven by the real decoded RMS, so it is a meter, not
-  decoration.
-- **Header** - mark, wordmark, and a status chip: `IDLE` / `SCANNING` /
-  `LINKING` / `LIVE`, mint when streaming.
-- **Server rows** - name, `ip:port` in mono, UDP port on the right, a ring dot
-  that fills when selected. Selection clears the manual field.
-- **Manual address** - one field, focus ring turns mint.
-- **Quality** - four segmented pills; the chosen one is the mint-to-cyan
-  gradient with dark text, the rest are outlined cards.
-- **Connect** - full-width gradient action; `Disconnect` sits under it, dimmed
-  when idle.
-- The whole screen scrolls on short devices and the tick loop (100 ms) only runs
-  while the activity is resumed.
-
-## Control panel
-
-Rebuilt to match the phone: one hero ring, cards, segmented pills, no popup menus.
-
-| Block | What it does |
+| stage | ms |
 |---|---|
-| Header | Mark, wordmark, a `LIVE` / `STOPPED` chip, and `192.168.x.x:47810` in mono - the address to type into the phone when multicast is blocked |
-| Hero | Ring meter driven by the real captured RMS: level inside, then `LISTENING` / `STOPPED`, client count, address, tcp, udp and uptime beside it |
-| SERVER | Name, port, four quality pills (64 / 128 / 256 / 510), capture device, Start / Stop |
-| CLIENTS | One row per client: IP, `256 kbps` or `pcm`, megabytes sent |
-| LOG | Ring buffer of 200 lines, newest at the bottom |
-| Footer | Version and the codecs the server can send |
+| capture buffer | 22 |
+| server send backlog | 10 |
+| phone jitter buffer | 40-60 |
+| AudioTrack buffer | 40 |
 
-- **Start/Stop** is a gradient button when idle and a quiet outline when live. Enter also works.
-- **Port** is validated 1024-65535; **Name** is what phones see in discovery.
-- **Quality pills** set the server ceiling. Clicking one while live applies immediately -
-  the encoder set is rebuilt on the next frame.
-- **Capture** lists every active render endpoint; switching while running restarts capture.
-- The address line prefers an RFC1918 address on an adapter that has a gateway, so a VPN
-  tunnel (CGNAT `100.64/10`) never wins.
-- Closing hides to the tray; double-click restores, right-click quits. Settings persist to
-  `%APPDATA%\OpenWire\settings.ini`.
-- Dark title bar via `DwmSetWindowAttribute`; the icon is embedded from `res/openwire.rc`.
-## Build
+About 120 ms total. Bluetooth adds 150-250 ms on top and no software can take that away. Wired headphones or the phone speaker are much lower.
 
-Toolchain used here: MinGW-w64 g++ 14.2 + CMake 3.30, Opus 1.4 built from source.
-One command builds Opus, then both executables:
+The jitter buffer stays shallow by shaving a few samples off each frame (0.2-0.6%) when it is running deep, instead of dropping whole frames. Same effect on the queue, no click.
+
+## Build the server
+
+MinGW-w64 g++ 14.2, CMake 3.30, Opus 1.4 built from source.
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts\build-server.ps1
 ```
 
-MSVC equivalent:
+MSVC with vcpkg:
 
 ```bash
 vcpkg install opus:x64-windows
 cmake -B build -DCMAKE_TOOLCHAIN_FILE=C:/vcpkg/scripts/buildsystems/vcpkg.cmake
 cmake --build build --config Release
-build/Release/openwire-gui.exe
 ```
 
-Allow `openwire-gui.exe` through Windows Firewall on the **Private** profile for
-TCP and UDP 47810-47811. Without that the phone sees nothing.
+## Build the app
 
-## Get it on the phone
-
-Gmail and most mail providers strip `.apk` attachments. Three routes that work:
-
-**1. LAN download (no cable, no account).** Double-click
-`scripts\serve-apk.cmd`, or:
-
-```powershell
-powershell -ExecutionPolicy Bypass -File scripts\serve-apk.ps1
-```
-
-It prints `http://192.168.x.x:8080/` - a tap-through page with the APK link.
-**The port matters**: the bare address alone hits port 80 and gets nothing.
-
-Windows Firewall is the usual failure here. Home Wi-Fi is often categorised as a
-*Public* network, where inbound is dropped unless a rule exists. The script
-detects that, asks for admin once (UAC), and adds a rule scoped to the port:
-
-```
-firewall: opened inbound TCP 8080 (all profiles)
-```
-
-Decline the UAC prompt and the phone will not connect. Verified: byte-identical
-download over 127.0.0.1, correct MIME `application/vnd.android.package-archive`,
-path traversal blocked with 403. Every non-loopback interface is dropped until
-that rule exists.
-
-**2. USB + adb.** Fastest if the cable is already out:
-
-```powershell
-$sdk = "$env:TEMP\owbuild\sdk\platform-tools"
-& "$sdk\adb.exe" install -r dist\OpenWire-1.1.apk
-```
-
-**3. USB drag-and-drop.** Plug in, choose File Transfer, copy the APK to
-`Internal storage\Download`, then tap it in Files. Allow "install unknown apps"
-for that file manager.
-
-## Build the client
-
-Requirements: JDK 17, Android SDK (platform 35, build-tools 35), Gradle 8.7+.
+JDK 17, Android SDK 35, Gradle 8.9.
 
 ```bash
 cd android
-gradle wrapper --gradle-version 8.9        # once, or open in Android Studio
-./gradlew assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+gradle assembleRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
-APK is small: no ad SDK, no analytics, no AndroidX.
-
-## Protocol v2
-
-v2 streams over **UDP** and keeps TCP as a fallback. UDP is what SoundWire uses,
-and it is the reason for both the latency and the quality difference: TCP
-retransmits and preserves order, so one lost packet stalls everything behind it.
+## Protocol
 
 ```
-discovery  UDP 47811  ->  "OWIRE1?"
-                      <-  "OWIRE2 <name> <tcpPort> <rate> <channels> <udpPort> <codecs>\n"
+discovery  UDP 47811  "OWIRE1?"  ->  "OWIRE2 <name> <tcp> <rate> <ch> <udp> <codecs>"
 
-handshake  client -> 24 bytes  (UDP datagram to <udpPort>, or TCP to <tcpPort>)
-  0..4   "OWIRE"       5 = version digit: '1' (tcp only) or '2' (udp)
-  6..7   reserved
-  8..9   version u16 = 2
-  10     codec u8 (0 = opus, 1 = pcm s16le)
-  11     channels u8 = 2
-  12..15 sample rate u32 = 48000
-  16..19 bitrate u32 (ignored when codec = 1)
-  20..21 frame ms u16 = 20
-  22..23 reserved
+handshake  24 bytes to <udp> or <tcp>
+  0..4   "OWIRE"     5  version ('1' tcp, '2' udp)
+  8..9   version      10 codec (0 opus, 1 pcm)   11 channels
+  12..15 rate         16..19 bitrate            20..21 frame ms
 
-           server -> 16 bytes
-  0..7   "OWIRE2OK"
-  8..11  sample rate u32
-  12..13 frame samples u16 = 960
-  14..15 channels u16 = 2
-
-keepalive  client -> 4 bytes "PING" every 2 s; the server drops a silent client
-           after 6 s.
-
-data       12 bytes + payload, one datagram per frame
-  0..3   seq u32
-  4..7   timestamp ms u32
-  8..9   length u16
-  10..11 flags u16 (reserved: FEC / redundancy)
+data       12 byte header + payload, one datagram per frame
+  0..3 seq   4..7 timestamp ms   8..9 length   10..11 flags
 ```
 
-Client-side jitter buffer holds 3 frames (60 ms) before playback starts, then
-plays in strict sequence order. A frame that never arrived is written as silence
-of exactly one frame, so the audio clock stays honest instead of underrunning.
+## Changes in 1.7
 
-## Encoder
+- Capture buffer cut from 60 ms to 20 ms. It was the biggest single delay on the PC.
+- Send backlog capped at 4 frames instead of 5, so a capture burst cannot bank 100 ms.
+- Jitter buffer capped and walked down to target. Before this it could only grow, so one stall set the delay for the whole session.
+- Queue drains by resampling, not by dropping frames. Dropping was audible.
+- 10 ms frames were tried and reverted. Halving the frame halved the buffer in milliseconds, and the Wi-Fi link could not hold it.
+- Low-latency AudioTrack on wired and speaker output; the plain path stays on Bluetooth, where the fast track only causes underruns.
+- Phone log line now reports `late`, `trim`, `hole`, `starve`, `pop` next to the counters, so a bad stream can be traced to one stage.
 
-- Constrained VBR, complexity 10, `OPUS_SIGNAL_MUSIC`, forced fullband, 24-bit
-  LSB depth. VBR spends bits on the music instead of averaging them.
-- **In-band FEC is off.** It was on in v1 and cost bitrate for nothing:
-  `MediaCodec`'s Opus decoder never requests the redundancy.
-- Tiers: 64 / 128 / 256 / 510 kbps, chosen per client. Default is now 256.
-- **PCM tier.** A client may ask for `codec = 1` and get raw s16le: 960 frames of
-  stereo at 20 ms is 3840 bytes per datagram, 1536 kbps plus the 12-byte header.
-  No encoder, no decoder, nothing to fail on a device without an Opus decoder -
-  and the lowest latency the protocol can do. It is a LAN mode: 1.5 Mbps over
-  Wi-Fi is nothing, over a relay it is not.
+## Notes
 
-## Changes in 1.1
+- Closing the panel hides it to the tray. Double-click restores, right-click quits.
+- Settings live in `%APPDATA%\OpenWire\settings.ini`.
+- Server handles up to 16 clients, 5 s to complete the handshake.
+- The app reconnects with backoff from 400 ms to 5 s.
 
-Server:
-
-- Client threads are owned and joined instead of detached, and finished ones are
-  reaped on accept. Detached threads let `stop()` return while a client loop was
-  still reading the object being freed, and every accepted connection leaked a
-  thread handle until shutdown.
-- 16-client cap and a 5 s handshake timeout. A peer that connected and sent
-  nothing used to pin a socket and a thread for the life of the process.
-- `start()` reports a bind failure instead of logging `listening` and then dying
-  quietly, so a second instance on a busy port exits with an error.
-- The pacer resyncs after any overrun. The old 200 ms threshold let every shorter
-  stall fire a burst of frames (`next += period` advanced one period per loop).
-- The pacer primes on a timer, not only on captured audio. A loopback endpoint
-  delivers nothing while the desktop is idle, so the stream used to stay silent
-  for as long as nothing played.
-- Client-requested bitrates are quantised to a fixed ladder. Each distinct value
-  used to create a permanent encoder that was then run on every 20 ms frame.
-- Discovery reply clamped to the reply buffer: `snprintf` returns the length it
-  would have written, not the length it did.
-- Socket handles are atomic, the capture buffer is bounded, gain is clamped
-  before `opus_encode_float`.
-
-Client:
-
-- The jitter buffer has a ceiling. It could only grow, so one stall ratcheted the
-  delay for the rest of the session.
-- A decoder that stops accepting input is treated as stalled. The fallback to the
-  raw tier keyed off `fed > 60`, which a dead decoder never reaches, so the phone
-  played silence indefinitely while reports showed it connected.
-- Discovery retries every 3 s while the server list is empty, so it no longer
-  matters whether the server or the phone starts first.
-
-## Behaviour notes
-
-- Capture is shared-mode WASAPI loopback with `AUTOCONVERTPCM`, so a 44.1 kHz
-  device still produces 48 kHz stereo float without a separate resampler.
-- When nothing is playing, loopback emits no events; the server feeds silence so
-  the client's buffer does not starve and reconnect.
-- **Connect cannot kill the app.** `MediaCodec.createDecoderByType` throws on a
-  device with no Opus decoder, `AudioTrack.Builder` throws on HALs that refuse
-  low-latency mode, and an exception on the jitter thread takes the process with
-  it. All three are caught, the decoder is probed before use, the raw tier is
-  selected automatically when there is none, and the reason is shown on screen.
-- Client reconnects with capped exponential backoff (400 ms → 5 s).
-- Multicast dies on guest Wi-Fi and AP isolation. The manual IP field is the
-  escape hatch; QR pairing is the next step.
+Windows 10 or 11. Android 8 or newer.

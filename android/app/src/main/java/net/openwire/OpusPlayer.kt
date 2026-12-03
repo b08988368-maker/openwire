@@ -1,7 +1,10 @@
 package net.openwire
 
+import android.content.Context
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
+import android.media.AudioManager
 import android.media.AudioTrack
 import android.media.MediaCodec
 import android.media.MediaCodecList
@@ -20,7 +23,7 @@ import java.nio.ByteBuffer
  * straight into the track, so the *track* buffer is what actually absorbs network
  * jitter — the tree only fixes ordering. This used to shrink the track to 3
  * frames (60 ms) for latency, which is less than one Wi-Fi power-save hiccup.
- * [TRACK_FRAMES] is now 6 (120 ms); it is the one knob that trades latency for
+ * [TRACK_FRAMES] is the allocation request; the running depth is [SHALLOW_FRAMES]
  * stability.
  *
  * A null packet means "that frame never arrived": one frame of silence is written
@@ -33,11 +36,13 @@ import java.nio.ByteBuffer
 class OpusPlayer(
     private val rate: Int = SAMPLE_RATE,
     private val channels: Int = CHANNELS,
-    private val direct: Boolean = false
+    private val direct: Boolean = false,
+    private val context: Context? = null
 ) {
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
     private var presentationUs = 0L
+    private var trimNext = 0
     private var frameSamples = rate * FRAME_MS / 1000
     private var frameBytes = frameSamples * channels * 2
     private var silence = ByteArray(frameBytes)
@@ -109,20 +114,20 @@ class OpusPlayer(
         val bytesPerFrame = frameSamples * trackChannels * 2
         val want = maxOf(minBuffer, bytesPerFrame * TRACK_FRAMES)
 
-        // Deliberately not requesting low latency. With a deep buffer the
-        // framework promotes the track to a fast track (flinger: activeMask=0x1),
-        // and fast tracks are built for small buffers on the primary output. Over
-        // A2DP - which adds ~200 ms on its own - low-latency mode buys nothing
-        // and costs smoothness. The plain mixer path is what we want here.
-        val player = buildTrack(want, lowLatency = false)
+        // Low-latency mode only pays off on a local output. Over A2DP the codec
+        // adds far more than the track ever will, and a fast track on a deep
+        // Bluetooth path is where the underruns come from.
+        val wired = !bluetoothOut()
+        val player = buildTrack(want, lowLatency = wired)
 
         player.play()
 
         // Allocate deep, then shrink. getMinBufferSize() reports 280 ms on this
         // ROM, and a blocking write keeps whatever is allocated completely full,
         // so the listener pays that as delay. setBufferSizeInFrames() lowers the
-        // running target without rebuilding the track.
-        val shallow = frameSamples * SHALLOW_FRAMES
+        // running target without rebuilding the track. A fast track can hold one
+        // frame; the mixer path needs two to survive a scheduling hiccup.
+        val shallow = frameSamples * (if (wired) 1 else SHALLOW_FRAMES)
         val got = try {
             player.setBufferSizeInFrames(shallow)
         } catch (_: Throwable) {
@@ -135,6 +140,26 @@ class OpusPlayer(
         }
 
         track = player
+    }
+
+    /**
+     * True when the media route is a Bluetooth sink. A fast track on an A2DP
+     * path trades a few milliseconds for underruns it cannot hear the benefit
+     * of, so the flag is only turned on for a local output.
+     */
+    private fun bluetoothOut(): Boolean {
+        val ctx = context ?: return false
+        val am = ctx.getSystemService(Context.AUDIO_SERVICE) as? AudioManager ?: return false
+        return try {
+            @Suppress("DEPRECATION")
+            if (am.isBluetoothA2dpOn || am.isBluetoothScoOn) return true
+            am.getDevices(AudioManager.GET_DEVICES_OUTPUTS).any {
+                it.type == AudioDeviceInfo.TYPE_BLUETOOTH_A2DP ||
+                    it.type == AudioDeviceInfo.TYPE_BLUETOOTH_SCO
+            }
+        } catch (_: Throwable) {
+            false
+        }
     }
 
     private fun buildTrack(want: Int, lowLatency: Boolean): AudioTrack {
@@ -162,7 +187,7 @@ class OpusPlayer(
         return builder.build()
     }
 
-    fun push(packet: ByteArray?) {
+    fun push(packet: ByteArray?, trim: Int = 0) {
         val player = track ?: return
         if (released) return
 
@@ -186,13 +211,18 @@ class OpusPlayer(
                 // A short or oversized frame would desync the track clock, so
                 // anything that is not exactly one frame becomes silence.
                 if (packet.size == frameBytes) {
-                    player.write(packet, 0, packet.size)
+                    // `trim` is the queue-drain nudge: a few bytes off the tail,
+                    // never enough to be heard as anything but a hair of pitch.
+                    val n = (packet.size - trim.coerceIn(0, 32)).coerceAtLeast(0)
+                    player.write(packet, 0, n)
                     level = rms(packet)
                 } else {
                     player.write(silence, 0, silence.size)
                 }
                 return
             }
+
+            trimNext = trim
 
             val decoder = codec ?: return
             val inIndex = decoder.dequeueInputBuffer(2_000)
@@ -233,7 +263,9 @@ class OpusPlayer(
                 buffer.limit(info.offset + info.size)
                 val pcm = ByteArray(info.size)
                 buffer.get(pcm)
-                player.write(pcm, 0, pcm.size)
+                val drop = trimNext.coerceIn(0, 32)
+                trimNext = 0
+                player.write(pcm, 0, (pcm.size - drop).coerceAtLeast(0))
                 val l = rms(pcm)
                 level = l
                 if (l > peak) peak = l

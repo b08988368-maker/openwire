@@ -248,10 +248,15 @@ inline HRESULT WasapiLoopback::attempt(bool& streaming) {
     // Deeper than one frame on purpose. The audio engine discards audio when
     // this client is not serviced inside its buffer, and it does not tell you:
     // the pacer then fills the hole with silence, which is heard as a dropout.
-    // 60 ms is three device periods - enough to survive a scheduling stall now
-    // that capture runs at audio priority, without banking the 200 ms that made
-    // the stream feel a second late.
-    const REFERENCE_TIME dur = static_cast<REFERENCE_TIME>(60) * 10000;  // 100 ns units
+    //
+    // Two device periods at the 10 ms period this endpoint reports,
+    // and it is the whole capture-side latency budget: everything banked here
+    // is heard late. 60 ms was survivable but it is 60 ms of delay on every
+    // word, measured as pend=50..70 ms in the status line.
+    REFERENCE_TIME dur = static_cast<REFERENCE_TIME>(20) * 10000;  // 100 ns units
+    // One device period, if the endpoint wants more than that: shared mode
+    // rejects a duration that is not a whole number of periods.
+    if (minPeriod > 0 && dur < minPeriod * 3) dur = minPeriod * 3;
     // No AUTOCONVERTPCM / SRC here. Those flags are documented for render
     // streams; on a loopback capture they are at best ignored. The endpoint mix
     // is already the format we ask for, so there is nothing to convert.

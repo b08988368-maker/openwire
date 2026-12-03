@@ -215,7 +215,7 @@ class PlaybackService : Service() {
         } catch (_: Throwable) {
         }
 
-        val audio = OpusPlayer(direct = wantPcm)
+        val audio = OpusPlayer(direct = wantPcm, context = applicationContext)
         audio.start()
         player = audio
         bufferMs = audio.bufferMs
@@ -224,8 +224,8 @@ class PlaybackService : Service() {
         // The callback needs the buffer it belongs to for the stats readout;
         // a local var keeps that from being a self-referencing initialiser.
         var buffer: JitterBuffer? = null
-        val handler: (ByteArray?) -> Unit = { frame ->
-            audio.push(frame)
+        val handler: (ByteArray?, Int) -> Unit = { frame, trim ->
+            audio.push(frame, trim)
             level = audio.level
             buffer?.let {
                 lostFrames = it.lost
@@ -268,7 +268,9 @@ class PlaybackService : Service() {
                 if (!streaming || generation.get() != gen) return@Thread
                 Log.i("OpenWire", "stats rx=${jb.received} lost=${jb.lost} " +
                     "held=${jb.held()} track=${audio.bufferMs}ms " +
-                    "level=${audio.level} bytes=${audio.produced}")
+                    "level=${audio.level} bytes=${audio.produced} " +
+                    "late=${jb.late} trim=${jb.trimmed} " +
+                    "hole=${jb.concealed} starve=${jb.starved} pop=${jb.popped}")
             }
         }, "openwire-stats").start()
 

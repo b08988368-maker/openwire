@@ -23,7 +23,7 @@ const val FRAME_MS = 20
 const val UDP_PORT_OFFSET = 2
 
 /** Hard floor on the jitter buffer ceiling, in frames. 25 = 500 ms. */
-private const val MIN_CEILING = 25
+private const val MIN_CEILING = 6
 
 data class ServerInfo(
     val name: String,
@@ -162,7 +162,7 @@ class Discovery(private val appContext: Context) {
  */
 class JitterBuffer(
     private val frameMs: Int = FRAME_MS,
-    private val onFrame: (ByteArray?) -> Unit
+    private val onFrame: (ByteArray?, Int) -> Unit
 ) {
     private val lock = Object()
     private val frames = TreeMap<Long, ByteArray>()
@@ -186,6 +186,20 @@ class JitterBuffer(
     @Volatile var received = 0L
         private set
 
+    // Where the audio actually goes. Without these the only visible number was
+    // `lost`, which cannot tell a hole from a trim from a late packet.
+    @Volatile var late = 0L
+        private set
+    @Volatile var trimmed = 0L
+        private set
+    @Volatile var concealed = 0L
+        private set
+    @Volatile var starved = 0L
+        private set
+    @Volatile var popped = 0L
+        private set
+
+
     /** Frames currently waiting to play. */
     fun held(): Int = synchronized(lock) { frames.size }
 
@@ -208,17 +222,18 @@ class JitterBuffer(
             val seq = unwrap(rawSeq)
             received++
             if (nextSeq < 0) nextSeq = seq
-            if (seq < nextSeq) return              // late: the listener already moved on
+            if (seq < nextSeq) { late++; return }  // late: the listener already moved on
             if (frames.containsKey(seq)) return     // duplicate
             frames[seq] = data
 
             // A buffer that may only ever grow is a buffer whose latency only
             // ever grows: one GC pause or one AudioTrack stall while on a slow
             // output route and the queue stays seconds deep for the rest of the
-            // session. Overflow means the link outran playback, so shed from the
-            // front - the oldest audio is the audio that can no longer be heard
-            // in time anyway.
-            val ceiling = maxOf(MIN_CEILING, target * 4)
+            // session. Overflow means the link outran playback, so cut the queue
+            // back to target in one step - a single skip - and then leave it
+            // alone. Trimming one frame per push turns every burst into a
+            // continuous skip: on this link that discarded half the stream.
+            val ceiling = maxOf(MIN_CEILING, target + 6)
             if (frames.size > ceiling) {
                 var drop = frames.size - target
                 while (drop > 0 && frames.isNotEmpty()) {
@@ -226,6 +241,7 @@ class JitterBuffer(
                     frames.remove(k)
                     nextSeq = k + 1
                     lost++
+                    trimmed++
                     drop--
                 }
             }
@@ -236,13 +252,13 @@ class JitterBuffer(
     /** Widen the buffer when the link proves it needs it, give it back when it does not. */
     fun noteGap() {
         sinceGap = 0
-        if (target < 8) target++
+        if (target < 4) target++
     }
 
-    /** One good frame. After 5 s clean, hand a millisecond of latency back. */
+    /** One good frame. After 3 s clean, hand a millisecond of latency back. */
     private fun decay() {
         sinceGap++
-        if (sinceGap > 250 && target > 2) {
+        if (sinceGap > 150 && target > 2) {
             target--
             sinceGap = 0
         }
@@ -284,10 +300,12 @@ class JitterBuffer(
                     if (key == null) {
                         // Starved: silence keeps the track's clock running.
                         out = null
+                        starved++
                     } else if (key <= nextSeq) {
                         out = frames.remove(key)
                         nextSeq = key + 1
                         last = out
+                        popped++
                         decay()
                     } else {
                         // A hole. Never jump forward: skipping deletes real time
@@ -295,6 +313,7 @@ class JitterBuffer(
                         // network and underruns.
                         val missing = key - nextSeq
                         lost += 1
+                        concealed++
                         noteGap()
                         if (missing > 4) {
                             // Too wide to conceal: the sender really did skip.
@@ -315,11 +334,23 @@ class JitterBuffer(
 
             if (idle) continue
 
-            // AudioTrack.write blocks once its buffer is full, and that blocking
-            // is what paces this loop: no wall-clock timer, no drift. A null frame
-            // writes silence, which also takes exactly frameMs of track time, so
-            // there is nothing to sleep for here.
-            onFrame(out)
+            // Clock drift between the sender and the output device is what makes
+            // the queue grow: playback consumes exactly what arrives, so a few
+            // ppm of difference is a queue that only gets deeper. Dropping a whole
+            // frame to correct it is a skip you can hear. Shaving a few samples is
+            // not: 4 bytes is one stereo sample, so 8 bytes is 0.2 % - about three
+            // cents - and it walks the queue back at ~2 ms per second.
+            var trim = 0
+            if (out != null) {
+                trim = when (held() - target) {
+                    in Int.MIN_VALUE..0 -> 0
+                    1 -> 8
+                    2 -> 16
+                    else -> 24
+                }
+            }
+
+            onFrame(out, trim)
         }
     }
 }

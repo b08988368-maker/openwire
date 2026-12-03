@@ -374,7 +374,7 @@ std::atomic<float> outGain{1.0f};
         // Bound on what capture may bank. 60 ms of device buffer hands over at
         // most three frames at once, so five is headroom without holding a
         // quarter second of audio the listener would hear as delay.
-        const size_t maxPending = frameFloats * 5;
+        const size_t maxPending = frameFloats * 4;
 
         // Capture arrives in device periods (10 ms here) while the pacer ticks
         // every 20 ms, so at tick time `pending` can legitimately hold less than

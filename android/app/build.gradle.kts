@@ -21,8 +21,8 @@ android {
         applicationId = "net.openwire"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1"
+        versionCode = 10
+        versionName = "1.7"
     }
 
     signingConfigs {
