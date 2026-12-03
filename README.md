@@ -15,7 +15,7 @@ No accounts, no ads, no trial, no telemetry, no bitrate locks.
 encoders, TCP hub, discovery responder. The GUI and the console are two thin
 front-ends over it, so a fix in the core lands in both.
 
-## Verified on this machine
+## Verified on my own machine
 
 Server smoke test (`scripts/smoke-test.ps1`), real sockets, real Opus:
 
