@@ -163,6 +163,7 @@ class Discovery(private val appContext: Context) {
 class JitterBuffer(
     private val frameMs: Int = FRAME_MS,
     private val targetFrames: Int = 2,
+    private val maxExtraFrames: Int = 2,
     private val onFrame: (ByteArray?) -> Unit
 ) {
     private val lock = Object()
@@ -271,7 +272,7 @@ class JitterBuffer(
     /** Widen the buffer when the link proves it needs it, give it back when it does not. */
     fun noteGap() {
         sinceGap = 0
-        if (target < targetFrames + 2) target++
+        if (target < targetFrames + maxExtraFrames) target++
     }
 
     /** One good frame. After 3 s clean, hand a millisecond of latency back. */
@@ -415,6 +416,10 @@ class StreamClient(
     }
 
     private fun loop() {
+        // The receive path is the one that decides how much buffer the queue
+        // needs: a socket read that loses the CPU to a background service is a
+        // late packet, and late packets are why the queue had to sit 80 ms deep.
+        android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_URGENT_AUDIO)
         var backoff = 400L
         while (running) {
             var connected = false

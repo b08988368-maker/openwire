@@ -280,6 +280,13 @@ class MainActivity : Activity() {
             ViewGroup.LayoutParams.MATCH_PARENT, ViewGroup.LayoutParams.WRAP_CONTENT
         ).apply { topMargin = dp(10) })
 
+        // States the trade instead of hiding it: game is the sharpest and the
+        // least forgiving, and music is the first thing that suffers for it.
+        modeBlock.addView(label("Game is sharpest, but music can crackle in it", 10.5f, cWarn).apply {
+            alpha = 0.85f
+            setPadding(dp(2), dp(10), 0, 0)
+        })
+
         panel.addView(modeBlock)
 
         // ----------------------------------------------------------- codec

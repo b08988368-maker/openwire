@@ -37,8 +37,7 @@ class OpusPlayer(
     private val rate: Int = SAMPLE_RATE,
     private val channels: Int = CHANNELS,
     private val direct: Boolean = false,
-    private val context: Context? = null,
-    private val trackFrames: Int = SHALLOW_FRAMES
+    private val context: Context? = null
 ) {
     private var codec: MediaCodec? = null
     private var track: AudioTrack? = null
@@ -127,7 +126,7 @@ class OpusPlayer(
         // so the listener pays that as delay. setBufferSizeInFrames() lowers the
         // running target without rebuilding the track. A fast track can hold one
         // frame; the mixer path needs two to survive a scheduling hiccup.
-        val shallow = frameSamples * (if (wired) 1 else trackFrames)
+        val shallow = frameSamples * (if (wired) 1 else SHALLOW_FRAMES)
         val got = try {
             player.setBufferSizeInFrames(shallow)
         } catch (_: Throwable) {

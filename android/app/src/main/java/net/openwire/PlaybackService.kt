@@ -172,15 +172,18 @@ class PlaybackService : Service() {
         val gen = generation.incrementAndGet()
         lastError = ""
 
-        // Mode is the latency/robustness trade, and it only moves two numbers:
-        // how many frames the queue holds, and how deep the track buffer runs.
-        // Music keeps the most, game the least.
+        // Mode is the latency/robustness trade, and it only moves one number:
+        // how deep the queue is allowed to sit. The track buffer has a hard
+        // floor of two frames - one frame (20 ms) underruns on this output and
+        // the stream falls apart end to end, which is what game mode did.
+        // Game also pins the queue: it never grows, so it stays sharp and pays
+        // for it with crackle on music.
         val queueFrames = when (mode) {
-            2 -> 2      // game  - 40 ms
-            1 -> 2      // video - 40 ms
-            else -> 3   // music - 60 ms
+            2 -> 2      // game  - 40 ms, pinned
+            1 -> 2      // video - 40 ms, may grow
+            else -> 3   // music - 60 ms, may grow
         }
-        val trackFrames = if (mode == 2) 1 else 2
+        val growFrames = if (mode == 2) 0 else 2
 
         // -1 = let the app choose. No Opus decoder on this device? Take the raw
         // path, which needs no decoder at all.
@@ -227,7 +230,7 @@ class PlaybackService : Service() {
         } catch (_: Throwable) {
         }
 
-        val audio = OpusPlayer(direct = wantPcm, context = applicationContext, trackFrames = trackFrames)
+        val audio = OpusPlayer(direct = wantPcm, context = applicationContext)
         audio.start()
         player = audio
         bufferMs = audio.bufferMs
@@ -244,7 +247,7 @@ class PlaybackService : Service() {
                 bufferedFrames = it.held()
             }
         }
-        val jb = JitterBuffer(onFrame = handler, targetFrames = queueFrames)
+        val jb = JitterBuffer(onFrame = handler, targetFrames = queueFrames, maxExtraFrames = growFrames)
         buffer = jb
         jitter = jb
         jb.start()

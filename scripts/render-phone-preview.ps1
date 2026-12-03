@@ -8,7 +8,7 @@ $ErrorActionPreference = "Stop"
 Add-Type -AssemblyName System.Drawing
 
 $W = 1080
-$H = 3080
+$H = 3180
 
 $bg       = [System.Drawing.Color]::FromArgb(255, 6, 8, 11)
 $card     = [System.Drawing.Color]::FromArgb(255, 13, 18, 24)
@@ -21,6 +21,7 @@ $main     = [System.Drawing.Color]::FromArgb(255, 234, 240, 246)
 $dim      = [System.Drawing.Color]::FromArgb(255, 125, 135, 148)
 $faint    = [System.Drawing.Color]::FromArgb(255, 74, 85, 97)
 $onAccent = [System.Drawing.Color]::FromArgb(255, 4, 20, 14)
+$warn     = [System.Drawing.Color]::FromArgb(255, 245, 165, 36)
 $mid      = [System.Drawing.Color]::FromArgb(255, 0, 0, 0) -as [System.Drawing.Color]
 
 # U+00B7, built at runtime so the file stays 7-bit.
@@ -256,7 +257,7 @@ Text "or type an address" 108 1518 900 114 42 $faint $styleReg "Near"
 # One card holding MODE / CODEC / QUALITY with rules between them, then a
 # single line that states what the three choices add up to. Mirrors the panel
 # built in MainActivity.onCreate.
-$panelRect = New-Object System.Drawing.RectangleF 60, 1716, 960, 915
+$panelRect = New-Object System.Drawing.RectangleF 60, 1716, 960, 990
 $panelPen = New-Object System.Drawing.Pen $stroke, 3
 Round-Rect $panelRect 60 $card $panelPen | Out-Null
 $panelPen.Dispose()
@@ -290,28 +291,29 @@ function Pill-Row($names, [float]$y, [int]$on) {
 
 Text "MODE" $innerX 1764 $innerW 42 30 $dim $styleBold "Near"
 Pill-Row @("Music", "Video", "Game") 1836 0
+Text "Game is sharpest, but music can crackle in it" $innerX 1974 $innerW 45 31.5 $warn $styleReg "Near"
 
-Rule 1992
-Text "CODEC" $innerX 2043 $innerW 42 30 $dim $styleBold "Near"
-Pill-Row @("Opus", "Direct") 2115 1
+Rule 2067
+Text "CODEC" $innerX 2118 $innerW 42 30 $dim $styleBold "Near"
+Pill-Row @("Opus", "Direct") 2190 1
 
-Rule 2271
-Text "QUALITY" $innerX 2322 $innerW 42 30 $dim $styleBold "Near"
-Pill-Row @("64", "128", "256", "510") 2394 2
+Rule 2346
+Text "QUALITY" $innerX 2397 $innerW 42 30 $dim $styleBold "Near"
+Pill-Row @("64", "128", "256", "510") 2469 2
 
 $summary = "video " + $dot + " 40 ms queue " + $dot + " 40 ms track " + $dot + " raw pcm"
-Text $summary $innerX 2538 $innerW 54 31.5 $faint $styleReg "Near"
+Text $summary $innerX 2613 $innerW 54 31.5 $faint $styleReg "Near"
 
 # ------------------------------------------------------------------ action
-$btn = New-Object System.Drawing.RectangleF 60, 2703, 960, 168
+$btn = New-Object System.Drawing.RectangleF 60, 2778, 960, 168
 Gradient-Pill $btn 54
-Text "Connect" 60 2703 960 168 46.5 $onAccent $styleBold "Center"
+Text "Connect" 60 2778 960 168 46.5 $onAccent $styleBold "Center"
 
-Text "Disconnect" 60 2916 960 66 39 $dim $styleBold "Center"
+Text "Disconnect" 60 2991 960 66 39 $dim $styleBold "Center"
 
 # ------------------------------------------------------------------ footer
 $footer = "openwire 2.0  " + $dot + "  udp + jitter buffer"
-Mono $footer 60 2990 960 48 27 $faint "Center"
+Mono $footer 60 3065 960 48 27 $faint "Center"
 
 $g.Dispose()
 $out = "$repo\docs\phone-ui.png"
